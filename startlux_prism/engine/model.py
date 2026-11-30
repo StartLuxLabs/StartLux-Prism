@@ -175,7 +175,9 @@ class Engine:
             raise ValueError(f"prompt_attention {self.opt.prompt_attention!r}: causal, bidirectional or auto")
         self.bidir = mode == "bidirectional"
         if self.bidir:                               # every prompt whole: nothing to share or cache
-            self.opt = dataclasses.replace(self.opt, share=False, prefix_cache=0)
+            self.opt = dataclasses.replace(self.opt, share=False, prefix_cache=0, max_trans=0)
+        # Decode keeps each layer's K/V. A whole-prompt readout only needs the current layer's, through the head.
+        self._reuse_attention_kv = self.bidir and self.opt.think_seqs == 0
         self.vision = None
         if self.opt.mmproj and (self.tp is None or self.tp.rank == 0):       # tensor parallel: rank 0 encodes images
             from ..vision import VisionTower
@@ -479,7 +481,8 @@ class Engine:
         f32, bf, i32 = torch.float32, torch.bfloat16, torch.int32
         z = lambda *s, dtype=f32: torch.zeros(*s, dtype=dtype, device=dev)  # noqa: E731
         HV, HK, D = cfg.v_heads, cfg.k_heads, cfg.gdn_dim
-        n_gdn, n_attn = len(self.gdn_index), len(self.attn_index)
+        n_gdn = len(self.gdn_index)
+        n_attn = 1 if self._reuse_attention_kv else len(self.attn_index)
         # persistent state slots: ZERO, ROOT (the system text), the prefix cache's, then the decoding sequences'; KV
         # rows: the system text, one batch (scratch), the prefix cache's, then the decoding sequences'
         n_cache = o.prefix_cache if o.prefix_cache > 0 and not lean else 0
@@ -674,21 +677,22 @@ class Engine:
 
     # ------------------------------------------------------------------ forward: shared pieces
     def _gdn_core(self, i, proj, T):
-        """Linear attention after the input projection: conv, chunk kernels, both waves.  o -> buf['o']."""
+        """Linear attention after the input projection: conv, chunk kernels, segment scans.  o -> buf['o']."""
         cfg, b, t, c, lw = self.cfg, self.buf, self.tab, self.cnt, self.layers[i]
         gi = self.gdn_index[i]
         KG.conv_prep(proj, lw["conv"], t["hist"], self.conv_state, gi, lw["dt_bias"], lw["a"], b["q"], b["k"],
                      b["v"], b["g"], b["beta"], c["tok"], T, cfg, t["saves"], c["saves"])
         KG.intra(b["k"], b["v"], b["g"], b["beta"], b["w"], b["u"], b["gc"], t["chunks"], c["chunks"], max_chunks(T),
                  cfg)
-        for wave in ("segs0", "segs1"):
+        waves = ("segs0",) if self.bidir else ("segs0", "segs1")  # whole prompts have no child segments
+        for wave in waves:
             KG.hrec(b["k"], b["w"], b["u"], b["gc"], b["vnew"], b["hc"], self.state, self.trans, gi, t[wave], c[wave],
                     max_segs(T), t["chunks"], cfg)
         KG.output(b["q"], b["k"], b["gc"], b["vnew"], b["hc"], b["o"], t["chunks"], c["chunks"], max_chunks(T), cfg)
 
     def _attn_core(self, i, proj, T, slots="all"):
         cfg, b, t, c, lw = self.cfg, self.buf, self.tab, self.cnt, self.layers[i]
-        ai = self.attn_index[i]
+        ai = 0 if self._reuse_attention_kv else self.attn_index[i]
         KA.qkv_norm_rope(proj, lw["q_norm"], lw["k_norm"], t["pos"], t["kvrow"], self.inv_freq, b["qbuf"], self.kv,
                          ai, c["tok"], T, cfg, slots=slots, k8=self.k8, mrope=t.get("mrope"), kv8s=self.kvs,
                          kv_mode=self.kv_mode)
@@ -737,7 +741,7 @@ class Engine:
     def _head_bf16(self, R):
         cfg, b, t, c = self.cfg, self.buf, self.tab, self.cnt
         i = cfg.n_layer - 1
-        lw, ai = self.layers[i], self.attn_index[i]
+        lw = self.layers[i]
         KE.gather_rows(b["x"], t["read"], b["xr"], c["read"], R)
         KE.gather_rows(b["h"], t["read"], b["hr"], c["read"], R)
         qg = b["qgr"][:R]
@@ -756,7 +760,8 @@ class Engine:
     def _head_attention(self, qg, R):
         cfg, b, t, c = self.cfg, self.buf, self.tab, self.cnt
         i = cfg.n_layer - 1
-        lw, ai = self.layers[i], self.attn_index[i]
+        lw = self.layers[i]
+        ai = 0 if self._reuse_attention_kv else self.attn_index[i]
         KA.qkv_norm_rope(qg, lw["q_norm"], lw["k_norm"], t["read_pos"], t["read"], self.inv_freq, b["qr"], self.kv,
                          ai, c["read"], R, cfg, slots="q", k8=self.k8, mrope=t.get("mrope"), kv8s=self.kvs,
                          kv_mode=self.kv_mode)
