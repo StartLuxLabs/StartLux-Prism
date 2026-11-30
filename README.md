@@ -197,7 +197,7 @@ The [live comparison](#live-comparison-video-understanding) sends this kind of r
 | H200 | Hopper, sm_90a | Tuned GEMM tables: int8 and W4A8 on warpgroup MMA with TMA (W4A8 from 128 rows) |
 | RTX 5090 | Blackwell, sm_120 | Tuned GEMM tables: int8, W4A8 |
 | A800 | Ampere, sm_80 | Tuned GEMM tables: int8, W4A8 |
-| RTX 4090 | Ada, sm_89 | Tested without tables: int8 on the Triton kernel, W4A8 on its tile rule |
+| RTX 4090 | Ada, sm_89 | Tuned int8 GEMM table for 9B projection shapes, W4A8 on its tile rule |
 
 Data parallelism runs every precision; tensor parallelism runs the int8 path on 2 or 4 GPUs (measured on H200s). The
 models and files measured on each GPU: [Models, GPUs and precisions](docs/serving.md#models-gpus-and-precisions).

@@ -56,7 +56,7 @@ def _w8a8_kernel(a_ptr, as_ptr, w_ptr, ws_ptr, out_ptr, outs_ptr, n_rows_ptr, M,
         for kk in range(0, K, BK):
             a = tl.load(a_p, mask=(rm < M)[:, None], other=0)
             w = tl.load(w_p, mask=nm[None, :], other=0)
-            acc3 = tl.dot(a, w, acc3)
+            acc3 = tl.dot(a, w, acc3, out_dtype=tl.int32)
             a_p += BK
             w_p += BK
         tl.store(out_ptr + rm[:, None] * stride_om + rn[None, :], acc3, mask=(rm < live)[:, None] & nm[None, :])
@@ -68,7 +68,7 @@ def _w8a8_kernel(a_ptr, as_ptr, w_ptr, ws_ptr, out_ptr, outs_ptr, n_rows_ptr, M,
         for kk in range(0, KS, BK):
             a = tl.load(a_p, mask=(rm < M)[:, None], other=0)
             w = tl.load(w_p, mask=nm[None, :], other=0)
-            acci = tl.dot(a, w, acci)
+            acci = tl.dot(a, w, acci, out_dtype=tl.int32)
             a_p += BK
             w_p += BK
         sa = tl.load(as_ptr + rm * G + g)
@@ -143,27 +143,33 @@ def pick(M, N, K, epi=0):
 
 @functools.lru_cache(None)
 def _table():
-    """(N, K) -> {M: choice}: the fastest of this module's Triton kernel and the CUDA ones (csrc/w8a8_gemm.cu: one CTA
-    per tile, or stream-K; on Hopper also csrc/w8a8_wgmma.cu) per projection shape and token count, measured with
-    weights streamed from DRAM (bench/cuda_gemm_micro.py --table) on this GPU's model: kernels/gemm_table_<gpu
-    tag>.json (rtx5090, h200; without one, the Triton kernel).  STARTLUX_PRISM_GEMM=triton turns it off, STARTLUX_PRISM_GEMM_TABLE names
-    another table file."""
+    """Choices by projection shape and token bucket, with the table's bucket matching policy.
+
+    kernels/gemm_table_<gpu tag>.json selects among Triton, CUDA tile/Stream-K and Hopper WGMMA. A sparse table can
+    set exact_buckets so unmeasured buckets use the Triton rule. STARTLUX_PRISM_GEMM=triton disables table dispatch;
+    STARTLUX_PRISM_GEMM_TABLE names another table file.
+    """
     from . import cuda_ext
     if os.environ.get("STARTLUX_PRISM_GEMM") == "triton":
-        return {}
+        return {}, False
     path = os.environ.get("STARTLUX_PRISM_GEMM_TABLE") or cuda_ext.table_path("gemm_table")
     if not os.path.exists(path):
-        return {}
-    raw = json.load(open(path))["table"]
+        return {}, False
+    with open(path, encoding="utf-8") as f:
+        raw = json.load(f)
     # "NxK": the projection's kernel; "NxKi": int32 sums out (gemm_i32, the tensor-parallel output projections)
-    return {tuple(int(x) for x in k.rstrip("i").split("x")) + (("i",) if k.endswith("i") else ()):
-            {int(m): c for m, c in v.items()} for k, v in raw.items()}
+    entries = {tuple(int(x) for x in k.rstrip("i").split("x")) + (("i",) if k.endswith("i") else ()):
+               {int(m): c for m, c in v.items()} for k, v in raw["table"].items()}
+    return entries, raw.get("exact_buckets", False)
 
 
 def _choice(N, K, M, i32=False):
-    t = _table().get((N, K, "i") if i32 else (N, K))
+    entries, exact_buckets = _table()
+    t = entries.get((N, K, "i") if i32 else (N, K))
     if not t:
         return None
+    if exact_buckets or M in t:
+        return t.get(M)
     m = min(t, key=lambda x: abs(math.log(x) - math.log(max(M, 1))))     # nearest measured token count
     return t[m]
 
@@ -218,6 +224,8 @@ def gemm(a, a_s, w, w_s, out, n_rows, gk, epi=0, outs=None, cfg=None, slots=None
                 return Deferred(split, a_s, w_s)
             cuda_ext.gemm_wg(a, a_s, w, w_s, out, n_rows, epi=epi, cfg=c[1], stages=c[2])
             return None
+        if c and c[0] == "triton":
+            cfg = c[1:]                                   # a bare entry uses the default Triton rule
     c = cfg or pick(M, N, K, epi)
     BM, BN, BK, GM, warps, stages = c[:6]
     split = c[6] if len(c) > 6 else 1
