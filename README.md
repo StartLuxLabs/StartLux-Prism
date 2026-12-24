@@ -316,7 +316,7 @@ Every suite: [benchmarks](docs/benchmarks.md#accuracy-startlux-decision-v1s-eval
 ## License
 
 The [StartLux-Prism Source-Available License](LICENSE.md) applies only to the StartLux-Prism v1.1 release.
-It covers StartLux-Prism's own code and incorporates the Anthropic exclusion provisions of Section 2 of MITNC-1.0.
+It covers StartLux-Prism's own code and incorporates the Anthropic exclusion provisions of Section 2 of [MITNC-1.0](https://github.com/the-shop/mitnc/blob/main/LICENSE).
 Commercial use requires a separate written license from StartLux.
 
 The files vendored from StartLux-Decision (`startlux_prism/jevfmt.py`, `startlux_prism/calibration.py`,
