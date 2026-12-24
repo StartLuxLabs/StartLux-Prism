@@ -315,7 +315,12 @@ Every suite: [benchmarks](docs/benchmarks.md#accuracy-startlux-decision-v1s-eval
 
 ## License
 
-StartLux-Prism's own code does not have a license yet; it will be chosen by the owner. The files vendored from
+The [StartLux-Prism v1.1 Source-Available License](LICENSE.md) applies only to StartLux's covered code in the
+**v1.1 release**. It permits specified noncommercial uses and free redistribution of source code subject to its
+terms, including the exclusions in Section 2. Business evaluation requires prior written approval. Commercial
+use requires a separate written agreement. Contact [contact@startlux.com](mailto:contact@startlux.com).
+
+The files vendored from
 StartLux-Decision (`startlux_prism/jevfmt.py`, `startlux_prism/calibration.py`, `startlux_prism/loops.py`) are under
 Apache-2.0 ([LICENSES/StartLux-Decision-Apache-2.0.txt](LICENSES/StartLux-Decision-Apache-2.0.txt)). Model weights are
 not part of this repository; StartLux-Decision's weights are CC BY-NC 4.0 (non-commercial).
