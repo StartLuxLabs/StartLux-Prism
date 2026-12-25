@@ -173,8 +173,9 @@ def find_mmproj(arg, gguf, model_dir):
 # 15.4 and 14.7 ms).  So the tower is recorded as a graph for an image size the second time that size comes, up to
 # GRAPH_TOKENS tokens (the gain is gone above), for the GRAPH_SIZES sizes used last; the graphs share one memory pool
 # (they never run at once, and every output is copied out before the next replay).  A replay gives the eager bits.
-GRAPH_TOKENS = 576
+GRAPH_TOKENS = 2048
 GRAPH_SIZES = 16
+FEAT_CACHE = 64
 
 
 class VisionTower:
@@ -194,6 +195,7 @@ class VisionTower:
         self.std = torch.tensor(c.std, dtype=torch.float32, device=self.device)
         self.bytes = sum(t.numel() * t.element_size() for t in self.w.values())
         self.graphs = collections.OrderedDict()      # (height, width) -> (graph, its input pixels, its output)
+        self.feat_cache = collections.OrderedDict()  # image.digest -> pinned CPU bf16 features
         self.seen = collections.Counter()
         self._pool = self._side = None
 
@@ -251,6 +253,12 @@ class VisionTower:
     @torch.no_grad()
     def encode(self, image, graphs=True):
         """An image's features (a new tensor).  graphs: replay or record the size's graph (module notes)."""
+        digest = getattr(image, "digest", b"")
+        if digest and FEAT_CACHE > 0:
+            cached = self.feat_cache.get(digest)
+            if cached is not None:
+                self.feat_cache.move_to_end(digest)
+                return cached.to(self.device, non_blocking=True)
         key = image.rgb.shape[:2]
         rec = self.graphs.get(key) if graphs else None
         if rec is not None:
@@ -258,12 +266,19 @@ class VisionTower:
             graph, src, out = rec
             src.copy_(torch.from_numpy(image.rgb), non_blocking=True)
             graph.replay()
-            return out.clone()
-        x = torch.from_numpy(image.rgb).to(self.device, non_blocking=True)
-        if not graphs or image.tokens > GRAPH_TOKENS or GRAPH_SIZES <= 0:
-            return self.forward(x)
-        self.seen[key] += 1
-        return self.forward(x) if self.seen[key] < 2 else self._record(key, x)
+            feats = out.clone()
+        else:
+            x = torch.from_numpy(image.rgb).to(self.device, non_blocking=True)
+            if not graphs or image.tokens > GRAPH_TOKENS or GRAPH_SIZES <= 0:
+                feats = self.forward(x)
+            else:
+                self.seen[key] += 1
+                feats = self.forward(x) if self.seen[key] < 2 else self._record(key, x)
+        if digest and FEAT_CACHE > 0:
+            self.feat_cache[digest] = feats.detach().to("cpu", non_blocking=False).pin_memory()
+            while len(self.feat_cache) > FEAT_CACHE:
+                self.feat_cache.popitem(last=False)
+        return feats
 
     def _record(self, key, x):
         """Record the tower for this image size, after one eager run on a side stream (as the engine's graphs are)
