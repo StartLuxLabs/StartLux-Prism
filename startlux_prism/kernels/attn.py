@@ -36,7 +36,10 @@ from triton.language.extra.cuda import libdevice
 # the same whatever its batch.  The head's blocks (one query each) keep the RTX 5090's tiles on every GPU.
 # STARTLUX_PRISM_ATTN_<NAME> overrides.
 LAUNCH = dict(BM=32, BN=32, WARPS=4, STAGES=3)
-LAUNCH_BY_GPU = {"h200": dict(BM=128, BN=64, WARPS=8, STAGES=2)}
+LAUNCH_BY_GPU = {
+    "h200": dict(BM=128, BN=64, WARPS=8, STAGES=2),
+    "rtxpro6000blackwellserveredition": dict(BM=64, BN=32, WARPS=4, STAGES=2),
+}
 
 
 @functools.lru_cache(None)
@@ -62,7 +65,11 @@ def _qkv_norm_rope_kernel(qkv_ptr, P, qn_ptr, kn_ptr, pos_ptr, kvrow_ptr, inv_fr
     if t >= tl.load(n_tok_ptr):
         return
     d = tl.arange(0, HD)
-    row = tl.load(kvrow_ptr + t)
+    row = tl.load(kvrow_ptr + t).to(tl.int64)
+    kvl_off = kv_layer_off.to(tl.int64)
+    k8l_off = k8_layer_off.to(tl.int64)
+    k8sl_off = k8s_layer_off.to(tl.int64)
+    kv8sl_off = kv8s_layer_off.to(tl.int64)
     if j < H + HKV:
         if j < H:
             base = qkv_ptr + t * P + j * 2 * HD
@@ -98,26 +105,26 @@ def _qkv_norm_rope_kernel(qkv_ptr, P, qn_ptr, kn_ptr, pos_ptr, kvrow_ptr, inv_fr
         else:
             if KVF8:
                 sc = tl.maximum(tl.max(tl.abs(y), 0), 1e-10) / 448.0
-                tl.store(kv_ptr + kv_layer_off + (j - H) * kv_head_stride + row * HD + d,
+                tl.store(kv_ptr + kvl_off + (j - H) * kv_head_stride + row * HD + d,
                          (y / sc).to(tl.float8e4nv).to(tl.uint8, bitcast=True))
-                tl.store(kv8s_ptr + kv8s_layer_off + (j - H) * kv8s_head_stride + row, sc)
+                tl.store(kv8s_ptr + kv8sl_off + (j - H) * kv8s_head_stride + row, sc)
             else:
-                tl.store(kv_ptr + kv_layer_off + (j - H) * kv_head_stride + row * HD + d, y.to(tl.bfloat16))
+                tl.store(kv_ptr + kvl_off + (j - H) * kv_head_stride + row * HD + d, y.to(tl.bfloat16))
             if K8:              # the same key as int8, one scale per token and kv head
                 sc = tl.maximum(tl.max(tl.abs(y), 0), 1e-10) / 127.0
-                tl.store(k8_ptr + k8_layer_off + (j - H) * k8_head_stride + row * HD + d,
+                tl.store(k8_ptr + k8l_off + (j - H) * k8_head_stride + row * HD + d,
                          libdevice.rint(y / sc).to(tl.int8))
-                tl.store(k8s_ptr + k8s_layer_off + (j - H) * k8s_head_stride + row, sc)
+                tl.store(k8s_ptr + k8sl_off + (j - H) * k8s_head_stride + row, sc)
     else:
         val = tl.load(qkv_ptr + t * P + H * 2 * HD + HKV * HD + (j - H - HKV) * HD + d)
         if KVF8:
             vf = val.to(tl.float32)
             sc = tl.maximum(tl.max(tl.abs(vf), 0), 1e-10) / 448.0
-            tl.store(kv_ptr + kv_layer_off + kv_kind_stride + (j - H - HKV) * kv_head_stride + row * HD + d,
+            tl.store(kv_ptr + kvl_off + kv_kind_stride + (j - H - HKV) * kv_head_stride + row * HD + d,
                      (vf / sc).to(tl.float8e4nv).to(tl.uint8, bitcast=True))
-            tl.store(kv8s_ptr + kv8s_layer_off + kv8s_kind_stride + (j - H - HKV) * kv8s_head_stride + row, sc)
+            tl.store(kv8s_ptr + kv8sl_off + kv8s_kind_stride + (j - H - HKV) * kv8s_head_stride + row, sc)
         else:
-            tl.store(kv_ptr + kv_layer_off + kv_kind_stride + (j - H - HKV) * kv_head_stride + row * HD + d, val)
+            tl.store(kv_ptr + kvl_off + kv_kind_stride + (j - H - HKV) * kv_head_stride + row * HD + d, val)
 
 
 @triton.jit
@@ -128,32 +135,58 @@ def _attend_range(acc, m_i, l_i, q, kv_ptr, k_base, v_base, kv8s_ptr, k8s_base, 
     q0 + i) sees key indices <= q0 + i.  KVF8: the arena holds e4m3 bytes and one fp32 scale per row."""
     d = tl.arange(0, HD)
     n = tl.arange(0, BN)
-    for kb in range(0, length, BN):
-        km = (kb + n) < length
+    LOG2E_SCALE: tl.constexpr = SCALE * 1.4426950408889634
+    full_end = (q0 // BN) * BN if CAUSAL else (length // BN) * BN
+    for kb in range(0, full_end, BN):
+        ridx = (start + kb + n).to(tl.int64)
         if KVF8:
-            kq = tl.load(kv_ptr + k_base + (start + kb + n)[:, None] * HD + d[None, :], mask=km[:, None], other=0)
+            kq = tl.load(kv_ptr + k_base + ridx[:, None] * HD + d[None, :])
             kf = kq.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-            ks = tl.load(kv8s_ptr + k8s_base + start + kb + n, mask=km, other=0.0)
+            ks = tl.load(kv8s_ptr + k8s_base + ridx)
             k = (kf * ks[:, None]).to(tl.bfloat16)
         else:
-            k = tl.load(kv_ptr + k_base + (start + kb + n)[:, None] * HD + d[None, :], mask=km[:, None], other=0.0)
-        s = tl.dot(q, tl.trans(k)) * SCALE
+            k = tl.load(kv_ptr + k_base + ridx[:, None] * HD + d[None, :])
+        s = tl.dot(q, tl.trans(k)) * LOG2E_SCALE
+        m_new = tl.maximum(m_i, tl.max(s, 1))
+        alpha = tl.math.exp2(m_i - m_new)
+        p = tl.math.exp2(s - m_new[:, None])
+        l_i = l_i * alpha + tl.sum(p, 1)
+        if KVF8:
+            vq = tl.load(kv_ptr + v_base + ridx[:, None] * HD + d[None, :])
+            vf = vq.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            vs = tl.load(kv8s_ptr + v8s_base + ridx)
+            v = (vf * vs[:, None]).to(tl.bfloat16)
+        else:
+            v = tl.load(kv_ptr + v_base + ridx[:, None] * HD + d[None, :])
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v)
+        m_i = m_new
+    for kb in range(full_end, length, BN):
+        km = (kb + n) < length
+        ridx = (start + kb + n).to(tl.int64)
+        if KVF8:
+            kq = tl.load(kv_ptr + k_base + ridx[:, None] * HD + d[None, :], mask=km[:, None], other=0)
+            kf = kq.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            ks = tl.load(kv8s_ptr + k8s_base + ridx, mask=km, other=0.0)
+            k = (kf * ks[:, None]).to(tl.bfloat16)
+        else:
+            k = tl.load(kv_ptr + k_base + ridx[:, None] * HD + d[None, :], mask=km[:, None], other=0.0)
+        s = tl.dot(q, tl.trans(k)) * LOG2E_SCALE
         ok = km[None, :]
         if CAUSAL:
             ok = ok & ((kb + n)[None, :] <= (q0 + rows)[:, None])
         s = tl.where(ok, s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, 1))
         m_use = tl.where(m_new == float("-inf"), 0.0, m_new)
-        alpha = tl.exp(m_i - m_use)
-        p = tl.exp(s - m_use[:, None])
+        alpha = tl.math.exp2(m_i - m_use)
+        p = tl.math.exp2(s - m_use[:, None])
         l_i = l_i * alpha + tl.sum(p, 1)
         if KVF8:
-            vq = tl.load(kv_ptr + v_base + (start + kb + n)[:, None] * HD + d[None, :], mask=km[:, None], other=0)
+            vq = tl.load(kv_ptr + v_base + ridx[:, None] * HD + d[None, :], mask=km[:, None], other=0)
             vf = vq.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-            vs = tl.load(kv8s_ptr + v8s_base + start + kb + n, mask=km, other=0.0)
+            vs = tl.load(kv8s_ptr + v8s_base + ridx, mask=km, other=0.0)
             v = (vf * vs[:, None]).to(tl.bfloat16)
         else:
-            v = tl.load(kv_ptr + v_base + (start + kb + n)[:, None] * HD + d[None, :], mask=km[:, None], other=0.0)
+            v = tl.load(kv_ptr + v_base + ridx[:, None] * HD + d[None, :], mask=km[:, None], other=0.0)
         acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v)
         m_i = m_new
     return acc, m_i, l_i
@@ -168,8 +201,9 @@ def _attend_range_q8(acc, m_i, l_i, q8, qs, kv_ptr, k8_ptr, k8_base, k8s_ptr, k8
     n = tl.arange(0, BN)
     for kb in range(0, length, BN):
         km = (kb + n) < length
-        k = tl.load(k8_ptr + k8_base + (start + kb + n)[:, None] * HD + d[None, :], mask=km[:, None], other=0)
-        ks = tl.load(k8s_ptr + k8s_base + start + kb + n, mask=km, other=0.0)
+        ridx = (start + kb + n).to(tl.int64)
+        k = tl.load(k8_ptr + k8_base + ridx[:, None] * HD + d[None, :], mask=km[:, None], other=0)
+        ks = tl.load(k8s_ptr + k8s_base + ridx, mask=km, other=0.0)
         s = tl.dot(q8, tl.trans(k)).to(tl.float32) * qs[:, None] * ks[None, :]
         ok = km[None, :]
         if CAUSAL:
@@ -180,7 +214,7 @@ def _attend_range_q8(acc, m_i, l_i, q8, qs, kv_ptr, k8_ptr, k8_base, k8s_ptr, k8
         alpha = tl.exp(m_i - m_use)
         p = tl.exp(s - m_use[:, None])
         l_i = l_i * alpha + tl.sum(p, 1)
-        v = tl.load(kv_ptr + v_base + (start + kb + n)[:, None] * HD + d[None, :], mask=km[:, None], other=0.0)
+        v = tl.load(kv_ptr + v_base + ridx[:, None] * HD + d[None, :], mask=km[:, None], other=0.0)
         acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v)
         m_i = m_new
     return acc, m_i, l_i

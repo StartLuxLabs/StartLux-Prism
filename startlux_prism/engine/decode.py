@@ -172,10 +172,10 @@ class Decoder:
                      hq=z(B, cfg.hidden, dtype=torch.int8), hs=z(B, cfg.hidden // KD.HEAD_G))
         else:
             b.update(x=z(B, cfg.hidden, dtype=bf), delta=z(B, cfg.hidden, dtype=bf), act=z(B, cfg.ffn, dtype=bf))
-        if e.mxfp4:                                  # MXFP4 MLP: quantizer inputs and outputs
-            b.update(x4=z(B, cfg.hidden, dtype=bf), aq4=z(B, cfg.hidden // 2, dtype=torch.uint8),
+        if e.mxfp4:                                  # MXFP4 MLP: fused norm/SwiGLU quantizer outputs
+            b.update(aq4=z(B, cfg.hidden // 2, dtype=torch.uint8),
                      as4=z(B, cfg.hidden // 32, dtype=torch.uint8),
-                     act4=z(B, cfg.ffn, dtype=bf), fq4=z(B, cfg.ffn // 2, dtype=torch.uint8),
+                     fq4=z(B, cfg.ffn // 2, dtype=torch.uint8),
                      fs4=z(B, cfg.ffn // 32, dtype=torch.uint8))
         if self.attn == "split":
             self.attn_scratch = KD.attn_scratch(B, self.max_len, cfg, dev)
@@ -246,7 +246,7 @@ class Decoder:
         cfg, e, b, n = self.cfg, self.eng, self.buf, self.n
         h, parts, aq, as_ = b["h"], b.get("parts"), b["aq"], b["as_"]
         if mxfp4:
-            x4, aq4, as4, act4, fq4, fs4 = b["x4"], b["aq4"], b["as4"], b["act4"], b["fq4"], b["fs4"]
+            aq4, as4, fq4, fs4 = b["aq4"], b["as4"], b["fq4"], b["fs4"]
         if self.tp is not None:
             self.tp.begin(B)
         pend = None
@@ -271,12 +271,9 @@ class Decoder:
                 self._q8_input(KQ.rows_q8, B, mix, lw["o_inv"], mq, as_, n, B)
                 pend = self._out_proj(mq, as_, lw["o_q"], lw["o_s"], h, n, parts, pd, B)
             if mxfp4:
-                KQ.fold(h, parts, pend, n, B)
-                KE.add_norm(h, None, lw["post_norm_fp4"], x4, n, B, cfg.eps, add=False)
-                KQ4.quantize_act(x4[:B], aq4[:B], as4[:B])
+                KQ4.fold_norm_mxfp4(h, lw["post_norm_fp4"], aq4[:B], as4[:B], n, B, cfg.eps, parts=parts, pending=pend)
                 KQ4.gemm(aq4[:B], as4[:B], lw["gu_mx4"], b["gu"][:B], B, epi=0)
-                KE.swiglu(b["gu"], act4, n, B)
-                KQ4.quantize_act(act4[:B], fq4[:B], fs4[:B])
+                KQ4.swiglu_mxfp4(b["gu"], fq4[:B], fs4[:B], n, B)
                 KQ4.gemm(fq4[:B], fs4[:B], lw["down_mx4"], h, B, epi=1)
                 pend = None
             else:
