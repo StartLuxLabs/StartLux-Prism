@@ -50,7 +50,7 @@ import torch
 from . import images as I
 from . import progress as P
 from .decide import Decider, request_controls
-from .engine.model import Engine, Options, group
+from .engine.model import Engine, Options, group, max_segs
 from .httpserve import serve
 
 
@@ -81,8 +81,20 @@ class Scheduler:
             finally:
                 self.gpu.release()
         f = Future()
-        self.q.put((rows, f, sum(len(r) for r in rows)))
+        self.q.put(self._make_item(rows, f))
         return f.result()
+
+    def _make_item(self, rows, f):
+        miss_tok, hit_tok, n_reads, ev_key = self.engine.group_info(rows)
+        return (rows, f, miss_tok, hit_tok, n_reads, ev_key)
+
+    def _marginal(self, item, batch_keys):
+        _, _, miss_tok, hit_tok, n_reads, ev_key = item
+        cache = self.engine.cache
+        if ev_key is not None and (ev_key in batch_keys or (cache is not None and cache.has(ev_key))):
+            return hit_tok, n_reads, max(1, n_reads), True
+        n_segs = (1 + n_reads) if (ev_key is not None or n_reads > 1) else max(1, n_reads)
+        return miss_tok, n_reads, n_segs, False
 
     def _drain(self, block):
         """Queued items -> self.pending (waiting for one if asked and there is none)."""
@@ -99,13 +111,50 @@ class Scheduler:
             self.pending_tokens += item[2]
 
     def _take(self):
-        """Pending items in arrival order, up to the token budget (at least one)."""
-        batch, tokens = [], 0
-        while self.pending and (not batch or tokens + self.pending[0][2] <= self.budget):
+        """Pending items in arrival order with marginal tree-token budgeting and same-evidence coalescing."""
+        if self.pending and self.engine.needs_chunked([self.pending[0][0]]):
             item = self.pending.popleft()
+            self.pending_tokens -= item[2]
+            return [item]
+        batch, tokens, reads, segs = [], 0, 0, 0
+        batch_keys = set()
+        max_r = self.engine.opt.max_read
+        max_s = max_segs(self.engine.max_tokens)
+        max_tok = self.engine.max_tokens
+        while self.pending:
+            head_item = self.pending[0]
+            if batch and self.engine.needs_chunked([head_item[0]]):
+                break
+            cost, nr, ns, _ = self._marginal(head_item, batch_keys)
+            if batch and (tokens + cost > self.budget or tokens + cost > max_tok
+                          or reads + nr > max_r or segs + ns > max_s):
+                break
+            item = self.pending.popleft()
+            self.pending_tokens -= item[2]
             batch.append(item)
-            tokens += item[2]
-        self.pending_tokens -= tokens
+            tokens += cost
+            reads += nr
+            segs += ns
+            ev_key = item[5]
+            if ev_key is not None and ev_key not in batch_keys:
+                batch_keys.add(ev_key)
+                if self.pending:
+                    coa_cap = max(self.budget, min(max_tok, tokens + 2048))
+                    rest = collections.deque()
+                    while self.pending:
+                        cand = self.pending.popleft()
+                        if cand[5] == ev_key and not self.engine.needs_chunked([cand[0]]):
+                            c_cost, c_nr, c_ns, _ = self._marginal(cand, batch_keys)
+                            if (tokens + c_cost <= coa_cap and tokens + c_cost <= max_tok
+                                    and reads + c_nr <= max_r and segs + c_ns <= max_s):
+                                self.pending_tokens -= cand[2]
+                                batch.append(cand)
+                                tokens += c_cost
+                                reads += c_nr
+                                segs += c_ns
+                                continue
+                        rest.append(cand)
+                    self.pending = rest
         return batch
 
     def _loop(self):
@@ -120,12 +169,29 @@ class Scheduler:
             # less, wait for the running pass so that the requests arriving meanwhile join the next one
             if self.pending and (inflight is None or self.pending_tokens >= self.overlap_tokens):
                 batch = self._take()
-                try:
-                    launched = (batch, self.engine.launch(self.engine.prepare([rows for rows, _, _ in batch], slot)))
-                    slot ^= 1
-                except Exception as e:                   # noqa: BLE001  every waiter of this batch gets the error
-                    for _, f, _ in batch:
+                if len(batch) == 1 and self.engine.needs_chunked([batch[0][0]]):
+                    if inflight is not None:
+                        self._complete(*inflight, overlapped=False)
+                        inflight = None
+                    rows, f = batch[0][0], batch[0][1]
+                    try:
+                        out = self.engine.run_chunked(rows)
+                        last = dict(self.engine.last, finish_to_result_ms=0.0)
+                        f.set_result((out, last))
+                        s = self.stats
+                        s["batches"] += 1
+                        s["groups"] += 1
+                        s["tokens"] += last["tokens"]
+                        s["max_groups"] = max(s["max_groups"], 1)
+                    except Exception as e:               # noqa: BLE001
                         f.set_exception(e)
+                else:
+                    try:
+                        launched = (batch, self.engine.launch(self.engine.prepare([it[0] for it in batch], slot)))
+                        slot ^= 1
+                    except Exception as e:               # noqa: BLE001  every waiter of this batch gets the error
+                        for it in batch:
+                            it[1].set_exception(e)
             if inflight is not None:
                 self._complete(*inflight, overlapped=launched is not None)
             inflight = launched
@@ -136,13 +202,14 @@ class Scheduler:
         try:
             out = self.engine.finish(b)
         except Exception as e:                           # noqa: BLE001
-            for _, f, _ in batch:
-                f.set_exception(e)
+            for it in batch:
+                it[1].set_exception(e)
             return
         last = dict(self.engine.last, finish_to_result_ms=0.0)
         i = 0
         t = time.perf_counter()
-        for rows, f, _ in batch:
+        for it in batch:
+            rows, f = it[0], it[1]
             f.set_result((out[i:i + len(rows)], last))
             i += len(rows)
         last["finish_to_result_ms"] = round((time.perf_counter() - t) * 1000, 3)
@@ -191,6 +258,14 @@ def main():
     ap.add_argument("--mem-fraction", type=float, default=0.9, help="share of the GPU's memory for --max-tokens 0")
     ap.add_argument("--graph-max-tokens", type=int, default=0,
                     help="token buckets above this run without CUDA graphs (0: every bucket has one)")
+    ap.add_argument("--max-read", type=int, default=512,
+                    help="largest read bucket (questions/readouts per batched pass; up to 1024)")
+    ap.add_argument("--max-trans", type=int, default=64,
+                    help="fresh shared-evidence segments per batch")
+    ap.add_argument("--mlp-chunk", type=int, default=4096,
+                    help="tokens per MLP chunk (bounds temporary gate|up and FFN activation buffers; 0: off)")
+    ap.add_argument("--chunk-kv-rows", type=int, default=0,
+                    help="KV-arena rows reserved for chunked prefill of prompts longer than --max-tokens (e.g. 131072 or 262144; 0: off)")
     ap.add_argument("--budget", type=int, default=8192,
                     help="tokens per batched pass when requests queue (a longer request still runs alone)")
     ap.add_argument("--no-graphs", action="store_true")
@@ -298,6 +373,8 @@ def main():
             a.think_kv_rows = a.think_kv_rows or a.think_seqs * (max_budget + 1024)
     engine = Engine(a.gguf, a.model_dir, Options(precision=a.precision, max_tokens=a.max_tokens, graphs=not a.no_graphs,
                                                   graph_max_tokens=a.graph_max_tokens, mem_fraction=a.mem_fraction,
+                                                  max_read=a.max_read, max_trans=a.max_trans, mlp_chunk=a.mlp_chunk,
+                                                  chunk_kv_rows=a.chunk_kv_rows,
                                                   calib=a.calib, mxfp4_side=a.mxfp4_side,
                                                   prefix_cache=a.prefix_cache,
                                                   prefix_cache_tokens=a.prefix_cache_tokens,
@@ -344,7 +421,8 @@ def main():
                                      "StartLux-Prism", "release_date": "2026-10-01"}]}).encode()
     health = json.dumps({"status": "ok", "model": a.name, "precision": a.precision,
                          "lower_precision": a.precision == "mxfp4", "tp": a.tp,
-                         "max_tokens": engine.max_tokens,
+                         "max_tokens": engine.max_tokens, "max_context": engine.max_context,
+                         "chunk_kv_rows": engine.chunk_kv_rows,
                          "batch_tokens": budget, "kind": kind, "think_mode": defaults.think_mode if thinks else "never",
                          "none_check": none_check, "allow_none": allow_none, "images": engine.vision is not None,
                          "max_images": a.max_images if engine.vision is not None else 0}
