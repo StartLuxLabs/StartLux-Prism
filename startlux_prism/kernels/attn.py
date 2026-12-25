@@ -66,6 +66,8 @@ def _qkv_norm_rope_kernel(qkv_ptr, P, qn_ptr, kn_ptr, pos_ptr, kvrow_ptr, inv_fr
         return
     d = tl.arange(0, HD)
     row = tl.load(kvrow_ptr + t).to(tl.int64)
+    if row < 0:
+        return
     kvl_off = kv_layer_off.to(tl.int64)
     k8l_off = k8_layer_off.to(tl.int64)
     k8sl_off = k8s_layer_off.to(tl.int64)

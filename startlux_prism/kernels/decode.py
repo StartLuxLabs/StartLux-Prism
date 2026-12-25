@@ -49,6 +49,8 @@ def _conv_step_kernel(proj_ptr, P, convw_ptr, conv_arena_ptr, arena_layer_stride
     grp = tl.program_id(1)
     if b >= tl.load(n_ptr):
         return
+    if tl.load(slot_ptr + b) < 0:
+        return
     b64 = b.to(tl.int64)
     if grp == 2 * HK + HV:
         hv = tl.arange(0, HVP)
@@ -92,6 +94,8 @@ def _gdn_step_kernel(q_ptr, k_ptr, v_ptr, g_ptr, beta_ptr, o_ptr, state_ptr, lay
     h = tl.program_id(1)
     iv = tl.program_id(2)
     if b >= tl.load(n_ptr):
+        return
+    if tl.load(slot_ptr + b) < 0:
         return
     b64 = b.to(tl.int64)
     hk = h % HK
@@ -417,3 +421,43 @@ def sample(vals, idx, seeds, steps, temps, top_ps, top_ks, out, n, B):
 def topk(logits, k, vals, idx):
     """The k largest logits of every row, descending (graph-capturable)."""
     torch.topk(logits, k, dim=1, largest=True, sorted=True, out=(vals, idx))
+
+
+@triton.jit
+def _advance_step_kernel(tok_out_ptr, tok_multi_ptr, k_idx, B_stride,
+                         src_ptr, pos_ptr, slot_ptr, kvrow_ptr, kvl_ptr, step_ptr,
+                         blocks_ptr, n_ptr,
+                         STOP0: tl.constexpr, STOP1: tl.constexpr, STOP2: tl.constexpr, STOP3: tl.constexpr):
+    """Advance per-row decode metadata on GPU between K-step CUDAGraph replays, freezing any row that hits a stop
+    token so its persistent GDN/conv slot and KV rows stay untouched for zero-reprefill continuation."""
+    b = tl.program_id(0)
+    if b >= tl.load(n_ptr):
+        return
+    b64 = b.to(tl.int64)
+    s = tl.load(slot_ptr + b64)
+    tok = tl.load(tok_out_ptr + b64)
+    tl.store(tok_multi_ptr + k_idx * B_stride + b64, tl.where(s >= 0, tok, -1))
+    if s < 0:
+        return
+    if (tok == STOP0) | (tok == STOP1) | (tok == STOP2) | (tok == STOP3):
+        tl.store(slot_ptr + b64, -1)
+        tl.store(kvrow_ptr + b64, -1)
+        return
+    tl.store(pos_ptr + b64, tl.load(pos_ptr + b64) + 1)
+    tl.store(kvrow_ptr + b64, tl.load(kvrow_ptr + b64) + 1)
+    kvl = tl.load(kvl_ptr + b64) + 1
+    tl.store(kvl_ptr + b64, kvl)
+    tl.store(step_ptr + b64, tl.load(step_ptr + b64) + 1)
+    tl.store(blocks_ptr + b64 * 4 + 3, kvl)
+    tl.store(src_ptr + b64, b.to(tl.int32))
+
+
+def advance_step(tok_out, tok_multi, k_idx, B_stride, src, pos, slot, kvrow, kvl, step, blocks, n, B, stop_ids):
+    if len(stop_ids) > 4:
+        raise ValueError(f"advance_step supports at most 4 stop_ids, got {len(stop_ids)}")
+    padded = tuple(int(x) for x in stop_ids) + (-1,) * (4 - len(stop_ids))
+    _advance_step_kernel[(B,)](
+        tok_out, tok_multi, k_idx, B_stride,
+        src, pos, slot, kvrow, kvl, step, blocks, n,
+        STOP0=padded[0], STOP1=padded[1], STOP2=padded[2], STOP3=padded[3],
+    )
