@@ -1331,6 +1331,9 @@ class Engine:
         n_reads = len(rows)
         if not rows:
             return 0, 0, 0, None
+        if isinstance(g, B.Group) and g.cont is not None:
+            tot = sum(len(r) for r in rows)
+            return tot, tot, n_reads, None
         if self.bidir or not self.opt.share:
             tot = sum(len(r) for r in rows)
             return tot, tot, n_reads, None

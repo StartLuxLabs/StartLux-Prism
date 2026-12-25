@@ -52,6 +52,7 @@ class Group:
     head: int = 0
     pos: list = None
     images: tuple = ()
+    cont: list = None
 
     def __iter__(self):
         return iter(self.rows)
@@ -148,9 +149,10 @@ def plan_batch(groups, sys_len, kv_scratch0, root_kv=(0, 0), share=True, cache=N
     trans = 0
     inserted, fresh = [], {}                    # fresh: evidence key -> the segment computing it in this batch
     keep_segs, kv_copies, deferred_copies = [], [], []
-    groups = [(g.rows, g.head, g.pos, g.images) if isinstance(g, Group) else (g, 0, None, ()) for g in groups]
-    groups = [([np.asarray(r, dtype=np.int32) for r in rows], head, pos, images)
-              for rows, head, pos, images in groups]
+    groups = [(g.rows, g.head, g.pos, g.images, g.cont) if isinstance(g, Group) else (g, 0, None, (), None)
+              for g in groups]
+    groups = [([np.asarray(r, dtype=np.int32) for r in rows], head, pos, images, cont)
+              for rows, head, pos, images, cont in groups]
     ts_len = len(think_system) if think_system is not None else 0
 
     def match_root(rows):
@@ -182,7 +184,9 @@ def plan_batch(groups, sys_len, kv_scratch0, root_kv=(0, 0), share=True, cache=N
 
     # look every request's and keep sequence's evidence up first, so making room never evicts one this batch uses
     hits = {}
-    for rows, head, _, images in groups:
+    for rows, head, _, images, cont in groups:
+        if cont is not None:
+            continue
         mr = match_root(rows)
         if mr is not None:
             _, r_len, _, tag = mr
@@ -211,8 +215,13 @@ def plan_batch(groups, sys_len, kv_scratch0, root_kv=(0, 0), share=True, cache=N
             read_seg.append(len(segs))
             segs.append(Seg(r[c:], c, e_seg, segs[e_seg].out_ref, root_kv=r_kv, **cut(i, c)))
 
-    for rows, head, pos, images in groups:
+    for rows, head, pos, images, cont in groups:
         cut = lambda i, a, b=None: part(pos, images, i, a, b)        # noqa: E731
+        if cont is not None:
+            for i, (r, (c_slot, c_kv0, c_kvlen, c_pos0)) in enumerate(zip(rows, cont)):
+                read_seg.append(len(segs))
+                segs.append(Seg(r, c_pos0, -1, c_slot, kv_parent=(c_kv0, c_kvlen), no_root=True, **cut(i, 0)))
+            continue
         mr = match_root(rows)
         if whole or mr is None:
             if not whole and system is None:

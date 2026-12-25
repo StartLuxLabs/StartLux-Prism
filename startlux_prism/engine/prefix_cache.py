@@ -172,6 +172,58 @@ class PrefixCache:
                 self.free.extend(slots)
                 self.leased_slots = max(0, self.leased_slots - len(slots))
 
+    def grow_lease(self, kv_start: int, new_len: int):
+        """Elastic lease expansion: try zero-copy in-place rightward expansion first (evicting overlapping cache
+        entries); if another active lease blocks rightward growth, relocate to a new non-overlapping span while
+        keeping kv_start reserved until release_kv_only(kv_start) is called after D2D KV copy.
+        Returns (new_kv_start, relocated) or None."""
+        with self.lock:
+            info = self.leases.get(kv_start)
+            if info is None or new_len <= 0 or new_len > self.kv_rows:
+                return None
+            old_len, held = info
+            if new_len <= old_len:
+                return kv_start, False
+            # Fast path: in-place rightward expansion
+            end_new = kv_start + new_len
+            end_old = kv_start + old_len
+            if end_new <= self.kv_start + self.kv_rows:
+                blocked = any(
+                    ls != kv_start and ls < end_new and ls + ll > end_old
+                    for ls, (ll, _) in self.leases.items()
+                )
+                if not blocked:
+                    for e in list(self.entries.values()):
+                        if e.kv_start < end_new and e.kv_start + e.length > end_old:
+                            self._evict(e)
+                            self.stats["lease_evictions"] += 1
+                    self.leases[kv_start] = (new_len, held)
+                    return kv_start, False
+            # Fallback: relocate to a fresh non-overlapping span
+            spans = self._lease_spans(new_len)
+            if not spans:
+                return None
+            while True:
+                new_start = self._gap(new_len)
+                if new_start is not None:
+                    break
+                unpinned = [e for e in self.entries.values() if self.pin_counts.get(e.key, 0) == 0]
+                candidates = [e for e in unpinned if any(lo <= e.kv_start < hi for lo, hi in spans)]
+                if not candidates:
+                    candidates = [e for e in self.entries.values() if any(lo <= e.kv_start < hi for lo, hi in spans)]
+                if not candidates:
+                    return None
+                self._evict(min(candidates, key=lambda e: e.last_used))
+                self.stats["lease_evictions"] += 1
+            self.leases[new_start] = (new_len, held)
+            self.leases[kv_start] = (old_len, ())
+            return new_start, True
+
+    def release_kv_only(self, kv_start: int):
+        """Release the old KV reservation after a relocated lease's D2D copy has been queued on stream."""
+        with self.lock:
+            self.leases.pop(kv_start, None)
+
     def no_room(self):
         """A miss that is not cached because its batch already writes as many new entries as it can; -> None."""
         with self.lock:
