@@ -57,11 +57,11 @@ from .prefix_cache import PrefixCache
 assert B.CHUNK == KG.CHUNK
 
 TOKEN_BUCKETS = (64, 128, 192, 256, 320, 384, 512, 640, 768, 1024, 1280, 1536, 2048, 2560, 3072, 4096, 5120, 6144,
-                 8192, 10240, 12288, 16384, 20480, 24576, 32768, 40960, 49152, 65536, 98304, 131072)
-READ_BUCKETS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
+                 8192, 10240, 12288, 16384, 20480, 24576, 32768, 40960, 49152, 65536, 98304, 131072, 196608, 262144)
+READ_BUCKETS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024)
 MAX_INSERTS = 64                     # new prefix-cache entries one batch may write (3 conv-tail rows each)
 CALIB_TOKENS = 8192                  # buffers while the bf16 weights are resident (calibration, before int8)
-KV_SCRATCH0 = 64                     # KV arena rows of the system text; one batch's scratch rows follow
+KV_SCRATCH0 = 128                    # KV arena rows of the system texts (ROOT + THINK_ROOT); scratch rows follow
 PARTS_ROWS = 8192                    # rows of the split-K partial-sum slots (split K is chosen only for small batches)
 AUTO_RESERVE = 3 << 29               # bytes kept free beyond the buffers when sizing them from free memory (1.5 GiB)
 AUTO_THINK_TOKENS = 8192             # think_seqs -1: thoughts get at most half of what is left after buffers this size
@@ -83,7 +83,7 @@ def smooth_quant(qs, act, dev, norm=None):
 
 
 def max_segs(T):
-    return min(256, max(8, T // 16))
+    return min(512, max(8, T // 16))
 
 
 def max_chunks(T):
@@ -141,6 +141,7 @@ class Options:
                                     # -1: as many as fit (Engine._auto_think), then think_kv_rows = that x think_rows_each
     think_kv_rows: int = 0          # KV-arena rows for the decoding sequences (each: its prompt, then its tokens)
     think_rows_each: int = 0        # think_seqs -1: KV rows per decoding sequence (the server: budget + 1,024)
+    chunk_kv_rows: int = 0          # KV-arena rows reserved for chunked prefill of prompts > max_tokens (0: off)
     mmproj: str = ""                # the vision tower (llama.cpp mmproj GGUF) for prompts with images; "": text only
     tp: int = 1                     # tensor parallelism over this many GPUs (int8; startlux_prism/tp.py: the group must be
                                     # started in this process first)
@@ -176,6 +177,24 @@ class Engine:
         self.bidir = mode == "bidirectional"
         if self.bidir:                               # every prompt whole: nothing to share or cache
             self.opt = dataclasses.replace(self.opt, share=False, prefix_cache=0)
+        self.think_system_ids = []
+        if not self.bidir and self.tok.kind == "auto_think":
+            try:
+                from ..think import Framing
+                fr = Framing(model_dir)
+                p1 = self.tok.encode(fr.prompt(J.from_systemone("x", {"type": "noul", "instructions": "q"})))
+                p2 = self.tok.encode(fr.prompt(J.from_systemone("y z", {"type": "noul", "instructions": "r"})))
+                n_ts = 0
+                while n_ts < min(len(p1), len(p2)) and p1[n_ts] == p2[n_ts]:
+                    n_ts += 1
+                self.think_system_ids = p1[:n_ts]
+            except Exception:                        # noqa: BLE001
+                self.think_system_ids = []
+        self._base_slots = 3 if self.think_system_ids else 2
+        self._kv_scratch0 = max(KV_SCRATCH0, ((len(self.tok.system_ids) + len(self.think_system_ids) + 63) // 64) * 64)
+        self.think_sys_len = len(self.think_system_ids)
+        self.think_system = np.asarray(self.think_system_ids, dtype=np.int32) if self.think_sys_len else None
+        self.think_root_kv = (len(self.tok.system_ids), self.think_sys_len) if self.think_sys_len else (0, 0)
         self.vision = None
         if self.opt.mmproj and (self.tp is None or self.tp.rank == 0):       # tensor parallel: rank 0 encodes images
             from ..vision import VisionTower
@@ -190,7 +209,7 @@ class Engine:
         self.int8_rest = self.mxfp4 and bool(self.opt.calib) and os.path.isfile(self.opt.calib)
         if self.mxfp4 and not self.int8_rest:
             raise ValueError("precision mxfp4 needs a Q8_0 file and an int8 calibration file (--calib FILE)")
-        self.mlp_chunk = max(0, self.opt.mlp_chunk) if self.mxfp4 else 0
+        self.mlp_chunk = max(0, self.opt.mlp_chunk)
         if self.tp is not None:                      # int8 shards straight from the Q8_0 values: no bf16 copy
             self._tp_weights(w)
             self.tp.setup(self.cfg.hidden, 2 * self.cfg.n_layer)   # the fused all-reduces' symmetric buffers
@@ -225,7 +244,7 @@ class Engine:
         del w
         torch.cuda.empty_cache()
         T = self.opt.max_tokens
-        if self.int8 or self.w4 or not T:            # the final buffers: this precision's only, at the chosen size
+        if self.int8 or self.w4 or not T:  # the final buffers: this precision's only, at the chosen size
             self._free_buffers()
             if self.opt.think_seqs < 0:
                 self._auto_think()
@@ -237,7 +256,7 @@ class Engine:
         o = self.opt
         free, total = torch.cuda.mem_get_info(self.device)
         P.step(f"buffers: batches up to {self.max_tokens:,} tokens, prefix cache "
-               f"{o.prefix_cache if self.cache is not None else 0} "
+               f"{self.cache.capacity if self.cache is not None else 0} "
                f"entries" + (f", {o.think_seqs} thoughts at once" if o.think_seqs > 0 else "")
                + f"; GPU memory {(total - free) / 2**30:.1f} of {total / 2**30:.1f} GiB in use "
                f"({self.load_s:.1f} s so far)")
@@ -472,7 +491,7 @@ class Engine:
             self._rec[key] = m if prev is None else torch.maximum(prev, m)
 
     # ------------------------------------------------------------------ buffers
-    def _make_buffers(self, T, dev, lean=False):
+    def _make_buffers(self, T, dev, lean=False, include_aliases=True):
         """Every device buffer of a T-token engine, for this precision's forward (bf16-only buffers for the bf16 path,
         int8 activations for the int8 one): {name: tensor}.  dev "meta" sizes them without memory."""
         cfg, o, R = self.cfg, self.opt, self.opt.max_read
@@ -484,8 +503,11 @@ class Engine:
         # rows: the system text, one batch (scratch), the prefix cache's, then the decoding sequences'
         n_cache = o.prefix_cache if o.prefix_cache > 0 and not lean else 0
         n_think = max(o.think_seqs, 0) if not lean else 0
-        rows = KV_SCRATCH0 + T + (o.prefix_cache_tokens if n_cache else 0) + (o.think_kv_rows if n_think else 0)
-        slots = 2 + n_cache + n_think
+        n_chunk_slots = 2 if (o.chunk_kv_rows > 0 and not lean and not self.bidir) else 0
+        chunk_rows = o.chunk_kv_rows if n_chunk_slots else 0
+        rows = (self._kv_scratch0 + T + (o.prefix_cache_tokens if n_cache else 0) + (o.think_kv_rows if n_think else 0)
+                + chunk_rows)
+        slots = self._base_slots + n_cache + n_think + n_chunk_slots
         out = dict(state=z(slots, n_gdn, HV, D, D), conv_state=z(slots, n_gdn, cfg.conv_kernel - 1, cfg.conv_dim),
                    trans=z(o.max_trans, HV, D, D))
         if o.kv_fp8:                                 # e4m3 + one fp32 scale per row
@@ -502,27 +524,52 @@ class Engine:
             # these rows on the stride's divisibility, which can change their layouts and so the order of their sums
             P = -(-P // 16) * 16
         mixw = max(cfg.value_dim, cfg.n_head * cfg.head_dim)
-        Tm = self.mlp_chunk or T
+        Tm = min(self.mlp_chunk, T) if self.mlp_chunk else T
         buf = dict(
             h=z(T, cfg.hidden), proj=z(T, P, dtype=bf), q=z(T, HK, D, dtype=bf), k=z(T, HK, D, dtype=bf),
             v=z(T, HV, D, dtype=bf), g=z(T, HV), beta=z(T, HV), w=z(T, HV, D, dtype=bf), u=z(T, HV, D, dtype=bf),
-            gc=z(T, HV), vnew=z(T, HV, D, dtype=bf), hc=z(max_chunks(T), HV, D, D, dtype=bf), o=z(T, HV, D),
-            mix=z(T, mixw, dtype=bf), qbuf=z(T, cfg.n_head, cfg.head_dim, dtype=bf), gu=z(Tm, 2 * cfg.ffn, dtype=bf),
+            gc=z(T, HV), hc=z(max_chunks(T), HV, D, D, dtype=bf), o=z(T, HV, D),
             hr=z(R, cfg.hidden), qgr=z(R, self.qn, dtype=bf), qr=z(R, cfg.n_head, cfg.head_dim, dtype=bf),
             mixr=z(R, cfg.n_head * cfg.head_dim, dtype=bf), gur=z(R, 2 * cfg.ffn, dtype=bf),
             logits=z(R, len(self.tok.letters)))
+        # Zero-copy aliasing of buffers with strictly disjoint lifetimes:
+        #   vnew (hrec/output)    -> v    (dead right after intra)
+        #   gu   (MLP only)       -> proj (GDN/Attn only, dead during MLP)
+        #   qbuf (Attn only)      -> hc   (GDN only)
+        #   mix  (Attn only in w4/int8; GDN writes directly to aq) -> o (GDN only, fp32 -> 2x bf16 capacity)
+        if include_aliases:
+            buf["vnew"] = buf["v"]
+        if Tm * 2 * cfg.ffn <= buf["proj"].numel():
+            if include_aliases:
+                buf["gu"] = buf["proj"].view(-1)[:Tm * 2 * cfg.ffn].view(Tm, 2 * cfg.ffn)
+        else:
+            buf["gu"] = z(Tm, 2 * cfg.ffn, dtype=bf)
+        if T * cfg.n_head * cfg.head_dim <= buf["hc"].numel():
+            if include_aliases:
+                buf["qbuf"] = buf["hc"].view(-1)[:T * cfg.n_head * cfg.head_dim].view(T, cfg.n_head, cfg.head_dim)
+        else:
+            buf["qbuf"] = z(T, cfg.n_head, cfg.head_dim, dtype=bf)
+        if (self.w4 or self.int8) and T * mixw <= buf["o"].numel() * 2:
+            if include_aliases:
+                buf["mix"] = buf["o"].view(bf).view(-1)[:T * mixw].view(T, mixw)
+        else:
+            buf["mix"] = z(T, mixw, dtype=bf)
         if self.w4:
-            K = max(cfg.ffn, cfg.value_dim, cfg.hidden, cfg.n_head * cfg.head_dim)
+            K_non_mlp = max(cfg.value_dim, cfg.hidden, cfg.n_head * cfg.head_dim)
+            K = max(cfg.ffn, K_non_mlp)
+            aq_elems = max(T * K_non_mlp, Tm * cfg.ffn)
             # int8 activations as the int8 path, with one scale per 256 inputs and the sum of every 32 (Q4_K's mins,
             # split in two bytes: kernels/w4a8.py quantize_ref)
-            buf.update(aq=z(T * K, dtype=torch.int8), as_=z(T * K // 256), xs=z(T * K // 16, dtype=torch.int8),
+            buf.update(aq=z(aq_elems, dtype=torch.int8), as_=z(aq_elems // 256), xs=z(aq_elems // 16, dtype=torch.int8),
                        aqr=z(R * K, dtype=torch.int8), asr=z(R * K // 256), xsr=z(R * K // 16, dtype=torch.int8))
         elif self.int8:
-            K = max(cfg.ffn, cfg.value_dim, cfg.hidden)
+            K_non_mlp = max(cfg.value_dim, cfg.hidden)
+            K = max(cfg.ffn, K_non_mlp)
+            aq_elems = max(T * K_non_mlp, Tm * cfg.ffn)
             # int8 activations: one flat buffer per side, viewed as [rows, K] row-major for each projection's K (the
             # producer kernels and the GEMM both index row * K); residual partial sums of split-K output projections,
             # added by the residual's next reader (split K pays only up to a few thousand rows: PARTS_ROWS)
-            buf.update(aq=z(T * K, dtype=torch.int8), as_=z(T), aqr=z(R * K, dtype=torch.int8), asr=z(R))
+            buf.update(aq=z(aq_elems, dtype=torch.int8), as_=z(T), aqr=z(R * K, dtype=torch.int8), asr=z(R))
             if self.tp is None:
                 buf["parts"] = z(4, min(T, PARTS_ROWS), cfg.hidden, dtype=i32)
             else:
@@ -532,9 +579,9 @@ class Engine:
                 buf.update(tp_parts=z(max(parts_elems(T, cfg.hidden), parts_elems(R, cfg.hidden)), dtype=i32),
                            tp_amax=z(max(T, R)))
         else:
-            buf.update(x=z(T, cfg.hidden, dtype=bf), delta=z(T, cfg.hidden, dtype=bf), act=z(T, cfg.ffn, dtype=bf),
+            buf.update(x=z(T, cfg.hidden, dtype=bf), delta=z(T, cfg.hidden, dtype=bf), act=z(Tm, cfg.ffn, dtype=bf),
                        xr=z(R, cfg.hidden, dtype=bf), deltar=z(R, cfg.hidden, dtype=bf), actr=z(R, cfg.ffn, dtype=bf))
-        if self.mxfp4:                               # MLP: MXFP4 activation blocks (fused norm/SwiGLU quant)
+        if self.mxfp4:                               # MLP: bf16 norm inputs and their MXFP4 blocks
             buf.update(aq4=z(Tm, cfg.hidden // 2, dtype=torch.uint8), as4=z(Tm, cfg.hidden // 32, dtype=torch.uint8),
                        fq4=z(Tm, cfg.ffn // 2, dtype=torch.uint8), fs4=z(Tm, cfg.ffn // 32, dtype=torch.uint8),
                        aq4r=z(R, cfg.hidden // 2, dtype=torch.uint8), as4r=z(R, cfg.hidden // 32, dtype=torch.uint8),
@@ -561,7 +608,7 @@ class Engine:
             if isinstance(x, dict):
                 return sum(walk(v) for v in x.values())
             return x.numel() * x.element_size()
-        return walk(self._make_buffers(T, "meta"))
+        return walk(self._make_buffers(T, "meta", include_aliases=False))
 
     def _auto_think(self):
         """Options.think_seqs -1: the most sequences decoding at once (a power of two, up to MAX_AUTO_THINK) whose slots
@@ -607,7 +654,8 @@ class Engine:
         return T
 
     def _free_buffers(self):
-        for k in ("state", "conv_state", "trans", "kv", "kvs", "k8", "buf", "_tabs", "tab", "counts", "cnt", "cache"):
+        for k in ("state", "conv_state", "trans", "kv", "kvs", "k8", "buf", "_tabs", "tab", "counts", "cnt",
+                  "cache", "arena"):
             if hasattr(self, k):
                 delattr(self, k)
         self.body_graphs, self.head_graphs, self._pool = {}, {}, None
@@ -622,12 +670,34 @@ class Engine:
         self.kvs = m.get("kvs")
         self.kv_mode = 16 if o.kv_fp8 else 0
         self.k8 = (m["k8"], m["k8s"]) if "k8" in m else None
-        self.kv_scratch0 = KV_SCRATCH0
-        cache_kv0 = KV_SCRATCH0 + T
+        self.kv_scratch0 = self._kv_scratch0
+        persist_slot0 = self._base_slots
+        persist_kv0 = self.kv_scratch0 + T
         n_cache = o.prefix_cache if o.prefix_cache > 0 and not lean else 0
         cache_rows = o.prefix_cache_tokens if n_cache else 0
-        self.cache = PrefixCache(range(2, 2 + n_cache), cache_kv0, cache_rows, o.prefix_cache_min) if n_cache else None
-        self.think_slot0, self.think_kv0 = 2 + n_cache, cache_kv0 + cache_rows     # engine/decode.py's slots and rows
+        n_think = max(o.think_seqs, 0) if not lean else 0
+        think_rows = o.think_kv_rows if n_think else 0
+        n_chunk_slots = 2 if (o.chunk_kv_rows > 0 and not lean and not self.bidir) else 0
+        chunk_rows = o.chunk_kv_rows if n_chunk_slots else 0
+        if n_cache > 0 and self.tp is None:
+            tot_slots = n_cache + n_think + n_chunk_slots
+            tot_rows = cache_rows + think_rows + chunk_rows
+            max_pins = max(0, tot_slots - n_think - n_chunk_slots)
+            self.arena = PrefixCache(range(persist_slot0, persist_slot0 + tot_slots), persist_kv0, tot_rows,
+                                     o.prefix_cache_min, max_pins=max_pins)
+            self.cache = self.arena
+            self.think_slot0, self.think_kv0 = persist_slot0, persist_kv0
+            self.chunk_slots = ()
+            self.chunk_kv0 = persist_kv0
+            self.chunk_kv_rows = chunk_rows
+        else:
+            self.arena = None
+            self.cache = (PrefixCache(range(persist_slot0, persist_slot0 + n_cache), persist_kv0, cache_rows,
+                                      o.prefix_cache_min) if n_cache else None)
+            self.think_slot0, self.think_kv0 = persist_slot0 + n_cache, persist_kv0 + cache_rows
+            self.chunk_slots = (self.think_slot0 + n_think, self.think_slot0 + n_think + 1) if n_chunk_slots else ()
+            self.chunk_kv0 = self.think_kv0 + think_rows
+            self.chunk_kv_rows = chunk_rows
         self.buf = m["buf"]
         shapes = self._table_shapes(T)
         self._tab_off, off = {}, 0
@@ -727,10 +797,19 @@ class Engine:
                 torch.mm(mix, lw["o"].t(), out=delta)
             KE.add_norm(h, b["delta"], lw["post_norm"], b["x"], c["tok"], T, cfg.eps)
             self._record((i, "gu"), x, self._n_live)
-            torch.mm(x, lw["gu"].t(), out=b["gu"][:T])
-            KE.swiglu(b["gu"], b["act"], c["tok"], T)
-            self._record((i, "down"), b["act"][:T], self._n_live)
-            torch.mm(b["act"][:T], lw["down"].t(), out=delta)
+            if self.mlp_chunk and T > self.mlp_chunk:
+                for t0 in range(0, T, self.mlp_chunk):
+                    rows = min(self.mlp_chunk, T - t0)
+                    torch.mm(x[t0:t0 + rows], lw["gu"].t(), out=b["gu"][:rows])
+                    KE.swiglu(b["gu"], b["act"], self._cnt(rows), rows)
+                    if self._rec is not None and t0 < self._n_live:
+                        self._record((i, "down"), b["act"][:rows], min(rows, self._n_live - t0))
+                    torch.mm(b["act"][:rows], lw["down"].t(), out=delta[t0:t0 + rows])
+            else:
+                torch.mm(x, lw["gu"].t(), out=b["gu"][:T])
+                KE.swiglu(b["gu"], b["act"], c["tok"], T)
+                self._record((i, "down"), b["act"][:T], self._n_live)
+                torch.mm(b["act"][:T], lw["down"].t(), out=delta)
 
     def _head_bf16(self, R):
         cfg, b, t, c = self.cfg, self.buf, self.tab, self.cnt
@@ -864,11 +943,26 @@ class Engine:
                     self._mlp_mxfp4(lw, b, h, T, cfg, c["tok"], parts=parts, pending=pend)
                     pend = None
             else:
-                KQ.norm_q8(h, lw["post_norm_s"], xq, as_, c["tok"], T, cfg.eps, parts=parts, pending=pend)
-                KW.gemm(xq, as_, lw["gu_q"], lw["gu_s"], b["gu"][:T], c["tok"], cfg.hidden, pdl=pd)
-                fq = self._rows(aq, T, cfg.ffn)
-                self._q8_input(KQ.swiglu_q8, T, b["gu"], lw["down_inv"], fq, as_, c["tok"], T)
-                pend = self._out_proj(fq, as_, lw["down_q"], lw["down_s"], h, c["tok"], parts, pd, T)
+                if self.mlp_chunk and T > self.mlp_chunk:
+                    KQ.fold(h, parts, pend, c["tok"], T)
+                    pend = None
+                    for t0 in range(0, T, self.mlp_chunk):
+                        rows = min(self.mlp_chunk, T - t0)
+                        ctok = self._cnt(rows)
+                        hc = h[t0:t0 + rows]
+                        xqc = self._rows(aq, rows, cfg.hidden)
+                        KQ.norm_q8(hc, lw["post_norm_s"], xqc, as_, ctok, rows, cfg.eps)
+                        KW.gemm(xqc, as_, lw["gu_q"], lw["gu_s"], b["gu"][:rows], ctok, cfg.hidden, pdl=pd)
+                        fqc = self._rows(aq, rows, cfg.ffn)
+                        self._q8_input(KQ.swiglu_q8, rows, b["gu"], lw["down_inv"], fqc, as_, ctok, rows)
+                        cpend = self._out_proj(fqc, as_, lw["down_q"], lw["down_s"], hc, ctok, parts, pd, rows)
+                        KQ.fold(hc, parts, cpend, ctok, rows)
+                else:
+                    KQ.norm_q8(h, lw["post_norm_s"], xq, as_, c["tok"], T, cfg.eps, parts=parts, pending=pend)
+                    KW.gemm(xq, as_, lw["gu_q"], lw["gu_s"], b["gu"][:T], c["tok"], cfg.hidden, pdl=pd)
+                    fq = self._rows(aq, T, cfg.ffn)
+                    self._q8_input(KQ.swiglu_q8, T, b["gu"], lw["down_inv"], fq, as_, c["tok"], T)
+                    pend = self._out_proj(fq, as_, lw["down_q"], lw["down_s"], h, c["tok"], parts, pd, T)
 
     def _head_int8(self, R, mxfp4=False):
         cfg, b, t, c = self.cfg, self.buf, self.tab, self.cnt
@@ -888,8 +982,7 @@ class Engine:
         self._q8_input(KQ.rows_q8, R, b["mixr"], lw["o_inv"], mq, as_, c["read"], R)
         pend = self._out_proj(mq, as_, lw["o_q"], lw["o_s"], b["hr"], c["read"], parts, pd, R)
         if mxfp4:
-            KQ4.fold_norm_mxfp4(b["hr"], lw["post_norm_fp4"], b["aq4r"][:R], b["as4r"][:R], c["read"], R, cfg.eps,
-                                parts=parts, pending=pend)
+            KQ4.fold_norm_mxfp4(b["hr"], lw["post_norm_fp4"], b["aq4r"][:R], b["as4r"][:R], c["read"], R, cfg.eps, parts=parts, pending=pend)
             KQ4.gemm(b["aq4r"][:R], b["as4r"][:R], lw["gu_mx4"], b["gur"][:R], R, epi=0)
             KQ4.swiglu_mxfp4(b["gur"], b["fq4r"][:R], b["fs4r"][:R], c["read"], R)
             KQ4.gemm(b["fq4r"][:R], b["fs4r"][:R], lw["down_mx4"], b["hr"], R, epi=1)
@@ -916,8 +1009,7 @@ class Engine:
 
     def _mlp_mxfp4(self, lw, b, out_h, rows, cfg, tok, parts=None, pending=None):
         """One layer's MLP over `rows` tokens: fused fold+norm+FP4 -> gate|up -> fused SwiGLU+FP4 -> down."""
-        KQ4.fold_norm_mxfp4(out_h, lw["post_norm_fp4"], b["aq4"][:rows], b["as4"][:rows], tok, rows, cfg.eps,
-                            parts=parts, pending=pending)
+        KQ4.fold_norm_mxfp4(out_h, lw["post_norm_fp4"], b["aq4"][:rows], b["as4"][:rows], tok, rows, cfg.eps, parts=parts, pending=pending)
         KQ4.gemm(b["aq4"][:rows], b["as4"][:rows], lw["gu_mx4"], b["gu"][:rows], rows, epi=0)
         KQ4.swiglu_mxfp4(b["gu"], b["fq4"][:rows], b["fs4"][:rows], tok, rows)
         KQ4.gemm(b["fq4"][:rows], b["fs4"][:rows], lw["down_mx4"], out_h, rows, epi=1)
@@ -959,11 +1051,23 @@ class Engine:
                 m = self._act(T, cfg.n_head * cfg.head_dim)
                 KQ.rows_g(mix, *m, tok, T)
                 KW4.gemm_segs(*m, lw["o"], h, tok, epi=1)
-            KQ.norm_g(h, lw["post_norm"], *x, tok, T, cfg.eps)
-            KW4.gemm_segs(*x, lw["gu"], b["gu"][:T], tok)
-            f = self._act(T, cfg.ffn)
-            KQ.swiglu_g(b["gu"], *f, tok, T)
-            KW4.gemm_segs(*f, lw["down"], h, tok, epi=1)
+            if self.mlp_chunk and T > self.mlp_chunk:
+                for t0 in range(0, T, self.mlp_chunk):
+                    rows = min(self.mlp_chunk, T - t0)
+                    ctok = self._cnt(rows)
+                    hc = h[t0:t0 + rows]
+                    xc = self._act(rows, cfg.hidden)
+                    KQ.norm_g(hc, lw["post_norm"], *xc, ctok, rows, cfg.eps)
+                    KW4.gemm_segs(*xc, lw["gu"], b["gu"][:rows], ctok)
+                    fc = self._act(rows, cfg.ffn)
+                    KQ.swiglu_g(b["gu"], *fc, ctok, rows)
+                    KW4.gemm_segs(*fc, lw["down"], hc, ctok, epi=1)
+            else:
+                KQ.norm_g(h, lw["post_norm"], *x, tok, T, cfg.eps)
+                KW4.gemm_segs(*x, lw["gu"], b["gu"][:T], tok)
+                f = self._act(T, cfg.ffn)
+                KQ.swiglu_g(b["gu"], *f, tok, T)
+                KW4.gemm_segs(*f, lw["down"], h, tok, epi=1)
 
     def _head_w4(self, R):
         cfg, b, t, c = self.cfg, self.buf, self.tab, self.cnt
@@ -1005,12 +1109,19 @@ class Engine:
         self.sys_len = len(ids)
         self.system = np.asarray(ids, dtype=np.int32)
         self.root_kv = (0, len(ids))
+        self.think_sys_len = len(self.think_system_ids)
+        self.think_system = np.asarray(self.think_system_ids, dtype=np.int32) if self.think_sys_len else None
+        self.think_root_kv = (self.sys_len, self.think_sys_len) if self.think_sys_len else (0, 0)
         if self.bidir:                               # whole prompts never continue the system text's state
             return
-        self._upload(B.plan_prefix(ids, kv_row0=0, bm=KA.launch("BM")))
+        self._upload(B.plan_prefix(ids, kv_row0=0, bm=KA.launch("BM"), slot=B.ROOT_SLOT))
         self._prefix_pass = True
         try:
-            self._body(TOKEN_BUCKETS[0])
+            self._body(self._bucket(len(ids), TOKEN_BUCKETS))
+            if self.think_sys_len:
+                self._upload(B.plan_prefix(self.think_system_ids, kv_row0=self.sys_len, bm=KA.launch("BM"),
+                                           slot=B.THINK_ROOT_SLOT))
+                self._body(self._bucket(self.think_sys_len, TOKEN_BUCKETS))
         finally:
             self._prefix_pass = False
         torch.cuda.synchronize()
@@ -1044,7 +1155,8 @@ class Engine:
         cache = self.cache if self.opt.share else None
         plan = B.plan_batch(groups, self.sys_len, self.kv_scratch0, self.root_kv, share=self.opt.share, cache=cache,
                             system=self.system, max_inserts=MAX_INSERTS - len(keep), max_trans=self.opt.max_trans,
-                            bm=KA.launch("BM"), keep=keep, whole=self.bidir)
+                            bm=KA.launch("BM"), keep=keep, whole=self.bidir,
+                            think_system=self.think_system, think_root_kv=self.think_root_kv)
         try:
             if plan.feats and self.vision is None:
                 raise ValueError("this engine has no vision tower: it reads text only")
@@ -1058,7 +1170,8 @@ class Engine:
                 raise ValueError("too many shared-evidence segments in one batch")
             if plan.counts["saves"] > 3 * MAX_INSERTS:     # the planner stays within both; a check, not a limit
                 raise ValueError("too many new prefix-cache entries in one batch")
-            return plan, T, self._bucket(plan.counts["read"], READ_BUCKETS)
+            R = 0 if plan.counts["read"] == 0 else self._bucket(plan.counts["read"], READ_BUCKETS)
+            return plan, T, R
         except Exception:
             if cache is not None:                  # the pass will not run: its new entries were never written
                 cache.discard(plan.inserted)
@@ -1077,6 +1190,20 @@ class Engine:
                 self.cache.discard(plan.inserted)
             raise
         return Batch(plan, T, R, slot, t0, time.perf_counter(), n_tabs=n_tabs)
+
+    def _apply_kv_copies(self, copies):
+        kvf = self.kv.view(-1, self.kv.shape[3], self.kv.shape[4])
+        kvsf = self.kvs.view(-1, self.kvs.shape[3]) if self.kvs is not None else None
+        k8f = self.k8[0].view(-1, self.k8[0].shape[2], self.k8[0].shape[3]) if self.k8 is not None else None
+        k8sf = self.k8[1].view(-1, self.k8[1].shape[2]) if self.k8 is not None else None
+        for src, dst, ln in copies:
+            if ln > 0 and src != dst:
+                kvf[:, dst:dst + ln, :].copy_(kvf[:, src:src + ln, :])
+                if kvsf is not None:
+                    kvsf[:, dst:dst + ln].copy_(kvsf[:, src:src + ln])
+                if k8f is not None:
+                    k8f[:, dst:dst + ln, :].copy_(k8f[:, src:src + ln, :])
+                    k8sf[:, dst:dst + ln].copy_(k8sf[:, src:src + ln])
 
     @torch.no_grad()
     def launch(self, b):
@@ -1104,12 +1231,15 @@ class Engine:
             self._graph("body", b.T).replay()
         else:
             self._body(b.T)
-        if self.opt.graphs:
-            self._graph("head", b.R).replay()
-        else:
-            self._head(b.R)
-        n = b.plan.counts["read"]
-        self._logits_host[b.slot][:n].copy_(self.buf["logits"][:n], non_blocking=True)
+        if b.plan.kv_copies:
+            self._apply_kv_copies(b.plan.kv_copies)
+        if b.R > 0:
+            if self.opt.graphs:
+                self._graph("head", b.R).replay()
+            else:
+                self._head(b.R)
+            n = b.plan.counts["read"]
+            self._logits_host[b.slot][:n].copy_(self.buf["logits"][:n], non_blocking=True)
         self._done[b.slot].record()
         return b
 
@@ -1128,8 +1258,9 @@ class Engine:
             b.images = feats[2]
         self.tp.run(self, b.slot, b.T, b.R, n, 0 if feats is None else len(feats[0]))
         self._pass(b.slot, b.T, b.R, n, feats)
-        n = b.plan.counts["read"]
-        self._logits_host[b.slot][:n].copy_(self.buf["logits"][:n], non_blocking=True)
+        if b.R > 0:
+            n = b.plan.counts["read"]
+            self._logits_host[b.slot][:n].copy_(self.buf["logits"][:n], non_blocking=True)
         self._done[b.slot].record()
         return b
 
@@ -1158,10 +1289,11 @@ class Engine:
             self._graph("body", T).replay()
         else:
             self._body(T)
-        if self.opt.graphs:
-            self._graph("head", R).replay()
-        else:
-            self._head(R)
+        if R > 0:
+            if self.opt.graphs:
+                self._graph("head", R).replay()
+            else:
+                self._head(R)
 
     def _encode_images(self, feats):
         """Rank 0: a batch's image rows as vision.write writes them -> (their packed rows, int64; their features, fp32
@@ -1179,18 +1311,132 @@ class Engine:
         """Wait for a launched batch; its letter logits ([26] fp32 per row, in order) and timings."""
         self._done[b.slot].synchronize()
         t = time.perf_counter()
-        logits = list(self._logits_host[b.slot][:b.plan.counts["read"]].clone())
+        n_read = b.plan.counts["read"]
+        logits = list(self._logits_host[b.slot][:n_read].clone()) if n_read else []
         p = b.plan
-        self.last = {"tokens": p.n_tok, "bucket": b.T, "read": p.counts["read"], "read_bucket": b.R,
+        self.last = {"tokens": p.n_tok, "bucket": b.T, "read": n_read, "read_bucket": b.R,
                      "segments": p.counts["segs"], "host_ms": round((b.t_staged - b.t0) * 1000, 3),
                      "gpu_ms": round((t - b.t_launch) * 1000, 3)}
         if b.images:
             self.last["images"] = b.images
         return logits
 
+    @property
+    def max_context(self):
+        return (getattr(self, "sys_len", 0) + self.chunk_kv_rows + self.max_tokens) if self.chunk_kv_rows else self.max_tokens
+
+    def group_info(self, g):
+        """Return (miss_tokens, hit_tokens, n_reads, ev_key) for marginal batch budgeting & same-evidence coalescing."""
+        rows = g.rows if isinstance(g, B.Group) else g
+        n_reads = len(rows)
+        if not rows:
+            return 0, 0, 0, None
+        if self.bidir or not self.opt.share:
+            tot = sum(len(r) for r in rows)
+            return tot, tot, n_reads, None
+        head = g.head if isinstance(g, B.Group) else 0
+        images = g.images if isinstance(g, B.Group) else ()
+        ek = B.evidence_key(rows, head, images, self.sys_len, self.system, self.think_system)
+        if ek is None:
+            tot = sum(len(r) for r in rows)
+            return tot, tot, n_reads, None
+        _, r_len, _, ev, key = ek
+        if ev is not None:
+            tails = sum(len(r) - head for r in rows)
+            ev_len = len(ev)
+            if self.cache is not None and ev_len >= self.cache.min_tokens:
+                return ev_len + tails, tails, n_reads, key
+            if n_reads > 1:
+                return ev_len + tails, ev_len + tails, n_reads, None
+        tot = sum(len(r) - r_len for r in rows)
+        return tot, tot, n_reads, None
+
+    def _est_group_tokens(self, g):
+        miss, _, _, _ = self.group_info(g)
+        return miss
+
+    def needs_chunked(self, groups):
+        if not self.chunk_kv_rows or self.bidir or len(groups) != 1:
+            return False
+        g = groups[0]
+        rows = g.rows if isinstance(g, B.Group) else g
+        r_min = self.sys_len
+        if self.think_sys_len and rows and len(rows[0]) > self.think_sys_len:
+            if np.array_equal(np.asarray(rows[0][:self.think_sys_len], dtype=np.int32), self.think_system):
+                r_min = self.think_sys_len
+        return any(len(r) - r_min > self.max_tokens for r in rows) or self._est_group_tokens(g) > self.max_tokens
+
+    def _prepare_plan(self, plan, slot=0):
+        t0 = time.perf_counter()
+        if plan.feats and self.vision is None:
+            raise ValueError("this engine has no vision tower: it reads text only")
+        T = self._bucket(plan.n_tok, TOKEN_BUCKETS)
+        while (plan.counts["segs"] > max_segs(T) or plan.counts["chunks"] > max_chunks(T)
+               or plan.counts["blocks"] > max_blocks(T)):
+            T = self._bucket(T + 1, TOKEN_BUCKETS)
+        if T > self.max_tokens:
+            raise ValueError(f"chunk of {plan.n_tok} tokens exceeds the engine's capacity")
+        R = 0 if plan.counts["read"] == 0 else self._bucket(plan.counts["read"], READ_BUCKETS)
+        n_tabs = self._stage_tables(plan, slot)
+        return Batch(plan, T, R, slot, t0, time.perf_counter(), n_tabs=n_tabs)
+
+    def run_chunked(self, g):
+        """Run a single long Group via chunked prefill with 2-deep double-buffered async pipelining."""
+        t0 = time.perf_counter()
+        rows = g.rows if isinstance(g, B.Group) else g
+        leased = None
+        if self.arena is not None:
+            need_rows = max(1, min(self.chunk_kv_rows, max((len(r) for r in rows), default=1)))
+            leased = self.arena.lease(need_rows, n_slots=2)
+            if leased is None:
+                raise RuntimeError(f"insufficient unified KV arena rows ({need_rows}) for chunked prefill")
+            c_slots, c_kv0 = leased
+            c_rows = need_rows
+        else:
+            c_slots, c_kv0, c_rows = self.chunk_slots, self.chunk_kv0, self.chunk_kv_rows
+        try:
+            steps, row_order = B.plan_chunk_steps(g, self.sys_len, self.kv_scratch0, self.root_kv, c_slots,
+                                                  c_kv0, c_rows, self.max_tokens,
+                                                  max_read=self.opt.max_read, system=self.system, bm=KA.launch("BM"),
+                                                  think_system=self.think_system, think_root_kv=self.think_root_kv)
+            emitted, total_tok, total_segs, host_ms, gpu_ms, images = [], 0, 0, 0.0, 0.0, 0
+            pending = None
+
+            def collect(batch):
+                nonlocal total_tok, total_segs, host_ms, gpu_ms, images
+                emitted.extend(self.finish(batch))
+                total_tok += self.last["tokens"]
+                total_segs += self.last["segments"]
+                host_ms += self.last["host_ms"]
+                gpu_ms += self.last["gpu_ms"]
+                images += self.last.get("images", 0)
+
+            for idx, step in enumerate(steps):
+                b = self._prepare_plan(step, slot=idx & 1)
+                self.launch(b)
+                if pending is not None:
+                    collect(pending)
+                pending = b
+            if pending is not None:
+                collect(pending)
+            out = [None] * len(row_order)
+            for pos_i, orig_i in enumerate(row_order):
+                out[orig_i] = emitted[pos_i]
+            self.last = {"tokens": total_tok, "bucket": self.max_tokens, "read": len(out), "chunks": len(steps),
+                         "segments": total_segs, "host_ms": round(host_ms, 3), "gpu_ms": round(gpu_ms, 3),
+                         "wall_ms": round((time.perf_counter() - t0) * 1000, 3), "chunked": True}
+            if images:
+                self.last["images"] = images
+            return out
+        finally:
+            if leased is not None:
+                self.arena.release_lease(c_slots, c_kv0)
+
     def run(self, groups):
         """groups: per request, a batch.Group or its prompt token rows -> [fp32 letter logits [26] per row, in order]
         (synchronous)."""
+        if self.needs_chunked(groups):
+            return self.run_chunked(groups[0])
         return self.finish(self.launch(self.prepare(groups)))
 
     def warm_up(self, buckets=None, reads=None):
