@@ -312,18 +312,19 @@ def _rows_q8_kernel(x_ptr, inv_s_ptr, q_ptr, s_ptr, n_ptr, amax_ptr, ep_ptr, w0,
 # ---- W4A8 (kernels/w4a8.py): one scale per 256 inputs, no smoothing (the weights are the file's own values), and
 # the sum of each 32 int8 values (for Q4_K's mins).  The same producers otherwise.
 @triton.jit
-def _store_g(y, q_ptr, s_ptr, xs_ptr, row, M, K: tl.constexpr, KP: tl.constexpr):
-    """y [KP] fp32 (zero past K) -> row `row` of q int8 [M, K], s fp32 [K / 256, M] and xs int8 [K / 256, M, 16]: per
-    256 inputs the scale and the sums S of the eight groups of 32 (|S| <= 32 * 127), split as eight S & 63 then eight
-    S >> 6 (super-block-major, as the GEMM reads them)."""
+def _store_g(y, q_ptr, s_ptr, xs_ptr, row, M, K: tl.constexpr, KP: tl.constexpr, OFF: tl.constexpr = 0):
+    """y [KP] fp32 (zero past K - OFF) -> columns OFF .. OFF + KP - 1 of row `row` in q int8 [M, K], s fp32
+    [K / 256, M] and xs int8 [K / 256, M, 16]: per 256 inputs the scale and the sums S of the eight groups of 32
+    (|S| <= 32 * 127), split as eight S & 63 then eight S >> 6 (super-block-major, as the GEMM reads them).
+    OFF must be a multiple of 256."""
     yg = tl.reshape(y, (KP // 256, 256))
     scale = libdevice.div_rn(tl.maximum(tl.max(tl.abs(yg), 1), 1e-10), 127.0)     # IEEE divisions, as the reference
     qv = libdevice.rint(libdevice.div_rn(yg, scale[:, None])).to(tl.int8)
-    gi = tl.arange(0, KP // 256)
+    gi = OFF // 256 + tl.arange(0, KP // 256)
     c = gi[:, None] * 256 + tl.arange(0, 256)[None, :]
     tl.store(q_ptr + row * K + c, qv, mask=c < K)
     tl.store(s_ptr + gi * M + row, scale, mask=gi < K // 256)
-    si = tl.arange(0, KP // 32)
+    si = OFF // 32 + tl.arange(0, KP // 32)
     sums = tl.sum(tl.reshape(qv.to(tl.int32), (KP // 32, 32)), 1)
     o = ((si // 8) * M + row) * 16 + si % 8
     tl.store(xs_ptr + o, (sums & 63).to(tl.int8), mask=si < K // 32)
@@ -346,37 +347,54 @@ def _norm_g_kernel(h_ptr, w_ptr, q_ptr, s_ptr, xs_ptr, n_ptr, M, eps, HID: tl.co
 
 
 @triton.jit
-def _gated_norm_g_kernel(o_ptr, z_ptr, P, Z_OFF, w_ptr, q_ptr, s_ptr, xs_ptr, n_ptr, M, eps,
-                         HV: tl.constexpr, HP: tl.constexpr, D: tl.constexpr, PDL: tl.constexpr):
-    """HP: HV rounded up to a power of two (the 27B's 48 value heads); the rows past HV are zero, past K for
-    _store_g."""
-    if PDL:                                          # sm_90 and later (_pdl)
-        tl.extra.cuda.gdc_launch_dependents()
-    t = tl.program_id(0).to(tl.int64)
-    if t >= tl.load(n_ptr):
-        return
-    hh = tl.arange(0, HP)
+def _gated_norm_g_piece(o_ptr, z_ptr, P, Z_OFF, w_ptr, q_ptr, s_ptr, xs_ptr, t, M, eps,
+                        HV: tl.constexpr, H_OFF: tl.constexpr, H: tl.constexpr, D: tl.constexpr):
+    hh = H_OFF + tl.arange(0, H)
     d = tl.arange(0, D)
     hm = (hh < HV)[:, None]
     idx = hh[:, None] * D + d[None, :]
     o = tl.load(o_ptr + t * HV * D + idx, mask=hm, other=0.0)
     z = tl.load(z_ptr + t * P + Z_OFF + idx, mask=hm, other=0.0).to(tl.float32)
     y = o * tl.rsqrt(tl.sum(o * o, 1) / D + eps)[:, None] * tl.load(w_ptr + d)[None, :] * (z / (1.0 + tl.exp(-z)))
-    _store_g(tl.reshape(y, (HP * D,)), q_ptr, s_ptr, xs_ptr, t, M, HV * D, HP * D)
+    _store_g(tl.reshape(y, (H * D,)), q_ptr, s_ptr, xs_ptr, t, M, HV * D, H * D, OFF=H_OFF * D)
 
 
 @triton.jit
-def _swiglu_g_kernel(gu_ptr, q_ptr, s_ptr, xs_ptr, n_ptr, M, FF: tl.constexpr, FP: tl.constexpr, PDL: tl.constexpr):
+def _gated_norm_g_kernel(o_ptr, z_ptr, P, Z_OFF, w_ptr, q_ptr, s_ptr, xs_ptr, n_ptr, M, eps,
+                         HV: tl.constexpr, H1: tl.constexpr, H2: tl.constexpr, D: tl.constexpr, PDL: tl.constexpr):
+    """Two power-of-2 head pieces (H1 + H2 >= HV: on 27B, 48 = 32 + 16 -> 0% masked lanes/super-blocks)."""
     if PDL:                                          # sm_90 and later (_pdl)
         tl.extra.cuda.gdc_launch_dependents()
     t = tl.program_id(0).to(tl.int64)
     if t >= tl.load(n_ptr):
         return
-    c = tl.arange(0, FP)
+    _gated_norm_g_piece(o_ptr, z_ptr, P, Z_OFF, w_ptr, q_ptr, s_ptr, xs_ptr, t, M, eps, HV, 0, H1, D)
+    if H2 > 0:
+        _gated_norm_g_piece(o_ptr, z_ptr, P, Z_OFF, w_ptr, q_ptr, s_ptr, xs_ptr, t, M, eps, HV, H1, H2, D)
+
+
+@triton.jit
+def _swiglu_g_piece(row_ptr, q_ptr, s_ptr, xs_ptr, t, M, FF: tl.constexpr, OFF: tl.constexpr, P: tl.constexpr):
+    c = OFF + tl.arange(0, P)
     m = c < FF
-    g = tl.load(gu_ptr + t * 2 * FF + c, mask=m, other=0.0).to(tl.float32)
-    u = tl.load(gu_ptr + t * 2 * FF + FF + c, mask=m, other=0.0).to(tl.float32)
-    _store_g(g / (1.0 + tl.exp(-g)) * u, q_ptr, s_ptr, xs_ptr, t, M, FF, FP)
+    g = tl.load(row_ptr + c, mask=m, other=0.0).to(tl.float32)
+    u = tl.load(row_ptr + FF + c, mask=m, other=0.0).to(tl.float32)
+    _store_g(g / (1.0 + tl.exp(-g)) * u, q_ptr, s_ptr, xs_ptr, t, M, FF, P, OFF=OFF)
+
+
+@triton.jit
+def _swiglu_g_kernel(gu_ptr, q_ptr, s_ptr, xs_ptr, n_ptr, M, FF: tl.constexpr, P1: tl.constexpr, P2: tl.constexpr,
+                     PDL: tl.constexpr):
+    """Two power-of-2 pieces (P1 + P2 >= FF: on 27B, 17,408 = 16,384 + 1,024 -> eliminates 47% masked lanes)."""
+    if PDL:                                          # sm_90 and later (_pdl)
+        tl.extra.cuda.gdc_launch_dependents()
+    t = tl.program_id(0).to(tl.int64)
+    if t >= tl.load(n_ptr):
+        return
+    row = gu_ptr + t * 2 * FF
+    _swiglu_g_piece(row, q_ptr, s_ptr, xs_ptr, t, M, FF, 0, P1)
+    if P2 > 0:
+        _swiglu_g_piece(row, q_ptr, s_ptr, xs_ptr, t, M, FF, P1, P2)
 
 
 @triton.jit
@@ -397,13 +415,21 @@ def norm_g(h, w, q, s, xs, n, T, eps):
 
 
 def gated_norm_g(o, proj, z_off, w, q, s, xs, n, T, cfg):
-    _gated_norm_g_kernel[(T,)](o, proj, proj.stride(0), z_off, w, q, s, xs, n, s.shape[1], cfg.eps, HV=cfg.v_heads,
-                               HP=_p2(cfg.v_heads), D=cfg.gdn_dim, PDL=_pdl(), num_warps=8)
+    HV, D = cfg.v_heads, cfg.gdn_dim
+    H1 = 1 << (HV.bit_length() - 1)
+    rem = HV - H1
+    H2 = max(_p2(rem), max(1, 256 // D)) if rem > 0 else 0
+    _gated_norm_g_kernel[(T,)](o, proj, proj.stride(0), z_off, w, q, s, xs, n, s.shape[1], cfg.eps, HV=HV,
+                               H1=H1, H2=H2, D=D, PDL=_pdl(), num_warps=8)
 
 
 def swiglu_g(gu, q, s, xs, n, T):
     FF = q.shape[1]
-    _swiglu_g_kernel[(T,)](gu, q, s, xs, n, s.shape[1], FF=FF, FP=_p2(FF), PDL=_pdl(), num_warps=16)
+    P1 = 1 << (FF.bit_length() - 1)
+    rem = FF - P1
+    P2 = max(_p2(rem), 256) if rem > 0 else 0
+    _swiglu_g_kernel[(T,)](gu, q, s, xs, n, s.shape[1], FF=FF, P1=P1, P2=P2, PDL=_pdl(),
+                           num_warps=8 if T <= 2048 else 16)
 
 
 def rows_g(x, q, s, xs, n, T):
