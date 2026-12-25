@@ -99,14 +99,14 @@ def _gdn_step_kernel(q_ptr, k_ptr, v_ptr, g_ptr, beta_ptr, o_ptr, state_ptr, lay
     dv = iv * BV + tl.arange(0, BV)
     sp = (state_ptr + tl.load(slot_ptr + b).to(tl.int64) * slot_stride + layer_off + h * D * D
           + dk[:, None] * D + dv[None, :])
-    S = tl.load(sp)
+    S = tl.load(sp, eviction_policy="evict_first")
     k = tl.load(k_ptr + (b64 * HK + hk) * D + dk).to(tl.float32)
     q = tl.load(q_ptr + (b64 * HK + hk) * D + dk).to(tl.float32)
     v = tl.load(v_ptr + (b64 * HV + h) * D + dv).to(tl.float32)
     S = S * tl.exp(tl.load(g_ptr + b64 * HV + h))
     delta = (v - tl.sum(S * k[:, None], 0)) * tl.load(beta_ptr + b64 * HV + h)
     S = S + k[:, None] * delta[None, :]
-    tl.store(sp, S)
+    tl.store(sp, S, eviction_policy="evict_first")
     tl.store(o_ptr + (b64 * HV + h) * D + dv, tl.sum(S * q[:, None], 0))
 
 
@@ -152,10 +152,10 @@ def _head_q8_kernel(a_ptr, as_ptr, w_ptr, ws_ptr, out_ptr, n_ptr, N, K: tl.const
         for gg in tl.static_range(GPI):
             g = g0 + gg
             a = tl.load(a_p + g * G, mask=(rm < live)[:, None], other=0)
-            w = tl.load(w_p + g * G, mask=nm[None, :], other=0)
+            w = tl.load(w_p + g * G, mask=nm[None, :], other=0, eviction_policy="evict_first")
             ai = tl.dot(a, w)
             sa = tl.load(as_ptr + rm * NG + g, mask=rm < live, other=0.0)
-            sw = tl.load(ws_ptr + g.to(tl.int64) * N + rn, mask=nm, other=0.0).to(tl.float32)
+            sw = tl.load(ws_ptr + g.to(tl.int64) * N + rn, mask=nm, other=0.0, eviction_policy="evict_first").to(tl.float32)
             acc += (ai.to(tl.float32) * sa[:, None]) * sw[None, :]
     tl.store(out_ptr + rm[:, None].to(tl.int64) * N + rn[None, :], acc, mask=(rm < live)[:, None] & nm[None, :])
 
@@ -345,7 +345,7 @@ def gdn_step(q, k, v, g, beta, o, state_arena, gdn_layer, slots, n, B, cfg, bv=6
     D = cfg.gdn_dim
     _gdn_step_kernel[(B, cfg.v_heads, D // bv)](
         q, k, v, g, beta, o, state_arena, gdn_layer * state_arena.stride(1), state_arena.stride(0), slots, n,
-        HK=cfg.k_heads, HV=cfg.v_heads, D=D, BV=bv, num_warps=4)
+        HK=cfg.k_heads, HV=cfg.v_heads, D=D, BV=bv, num_warps=8 if B >= 4 else 4)
 
 
 HEAD_G = 32                         # Q8_0 block: the output head's weights as stored
@@ -356,10 +356,16 @@ def head_quant(h, norm, q, s, n, B, eps):
     _head_quant_kernel[(B,)](h, norm, q, s, n, eps, HID=HID, HP=_p2(HID), G=HEAD_G, num_warps=8)
 
 
-def head_q8(a, a_s, w, w_s, out, n, B, bn=64, gpi=4, warps=4, stages=3):
+def head_q8(a, a_s, w, w_s, out, n, B, bn=None, gpi=None, warps=4, stages=None):
     """a int8 [B, K], a_s fp32 [B, K/32], w int8 [N, K], w_s fp16 [K/32, N] -> out fp32 [B, N]."""
     N, K = w.shape
     bm = max(16, min(64, _p2(B)))
+    if bn is None:
+        bn = 32 if bm >= 64 else 64
+    if gpi is None:
+        gpi = 16 if (bm == 32 and K % (HEAD_G * 16) == 0) else 8
+    if stages is None:
+        stages = 3 if bm >= 64 else (2 if gpi == 16 else 4)
     _head_q8_kernel[(triton.cdiv(N, bn), triton.cdiv(B, bm))](a, a_s, w, w_s, out, n, N, K=K, BM=bm, BN=bn, G=HEAD_G,
                                                                GPI=gpi, num_warps=warps, num_stages=stages)
 
