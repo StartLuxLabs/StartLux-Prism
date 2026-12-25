@@ -81,6 +81,7 @@ class Step:
     B: int
     slot: int
     t_launch: float
+    K: int = 1
 
 
 def load_head(gguf_path):
@@ -198,7 +199,10 @@ class Decoder:
         else:
             self._stage = [torch.zeros(off, dtype=i32).pin_memory() for _ in range(2)]
         self._stage_np = [x.numpy() for x in self._stage]
+        self.max_K = 4
+        b["tok_multi"] = z(self.max_K, B, dtype=i32)
         self._tok_host = [torch.zeros(B, dtype=i32).pin_memory() for _ in range(2)]
+        self._tok_multi_host = [torch.zeros(self.max_K, B, dtype=i32).pin_memory() for _ in range(2)]
         self._done = [torch.cuda.Event() for _ in range(2)]
 
     # ------------------------------------------------------------------ forward
@@ -468,6 +472,38 @@ class Decoder:
         """Wait for a launched step: the sampled token of each row (numpy int32)."""
         self._done[step.slot].synchronize()
         return self._tok_host[step.slot][:len(step.rows)].numpy().copy()
+
+    @torch.no_grad()
+    def launch_multi(self, rows, slot, K, stop_ids=EOS):
+        """Queue K consecutive GPU-resident decode steps for `rows` with stop-token freeze between replays."""
+        n = len(rows)
+        if not 0 < n <= self.max_B:
+            raise ValueError(f"{n} rows for a decode step (1 to {self.max_B})")
+        if not 1 <= K <= self.max_K:
+            raise ValueError(f"K={K} out of 1..{self.max_K}")
+        B = next(b for b in DEC_BUCKETS if b >= n)
+        t0 = time.perf_counter()
+        self._stage_rows(rows, slot)
+        self._tabs.copy_(self._stage[slot], non_blocking=True)
+        g = self._graph(B) if self.graphs else None
+        t = self.t
+        tm = self.buf["tok_multi"]
+        for k in range(K):
+            if g is not None:
+                g.replay()
+            else:
+                self._forward(B)
+            KD.advance_step(self.buf["tok_out"], tm, k, self.max_B,
+                            t["src"], t["pos"], t["slot"], t["kvrow"], t["kvl"], t["step"],
+                            t["blocks"], self.n, B, stop_ids=stop_ids)
+        self._tok_multi_host[slot][:K, :n].copy_(tm[:K, :n], non_blocking=True)
+        self._done[slot].record()
+        return Step(rows, B, slot, t0, K=K)
+
+    def finish_multi(self, step):
+        """Wait for a K-step launch: [K, n] int32 array (-1 for sub-steps after a row froze on stop token)."""
+        self._done[step.slot].synchronize()
+        return self._tok_multi_host[step.slot][:step.K, :len(step.rows)].numpy().copy()
 
     def logits(self, n):
         """The last step's logits of its first n rows (tests)."""

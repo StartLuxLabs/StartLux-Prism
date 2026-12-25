@@ -347,31 +347,70 @@ class Detokenizer:
         return ""
 
 
+def _stop_token_ids(tok):
+    """Resolve single-token IDs for STOP strings (e.g. '</think>') from the tokenizer."""
+    if not hasattr(tok, "encode"):
+        return ()
+    ids = []
+    for s in STOP:
+        enc = tok.encode(s, add_special_tokens=False)
+        seq = enc.ids if hasattr(enc, "ids") else enc
+        if len(seq) == 1:
+            ids.append(int(seq[0]))
+    return tuple(ids)
+
+
 class StreamThought:
     """A thought as v1.1 takes it from one streamed request (pipeline.py _stream on vLLM's stream): fed one sampled
-    token at a time; add() says when generation stops.  result() -> (text, tokens, ended)."""
+    token at a time; add() says when generation stops.  result() -> (text, tokens, ended).
+    O(1) fast-path buffers normal tokens and flushes through Detokenizer only on EOS, resolved single-token stop IDs,
+    budget, or chunk_tokens loop-check boundaries."""
 
-    def __init__(self, tok, prompt_ids, budget, every):
-        self.detok = Detokenizer(tok, prompt_ids)
+    def __init__(self, tok, prompt_ids, budget, every, stop_ids=None):
+        self._tok, self._prompt_ids = tok, prompt_ids
+        self._stop_ids = _stop_token_ids(tok) if stop_ids is None else tuple(stop_ids)
+        self.detok = None
+        self._buf = []
         self.budget, self.every = budget, every
         self.text, self.tokens, self.check, self.ended = "", 0, every, "budget"
 
+    def _flush(self):
+        if self.detok is None:
+            self.detok = Detokenizer(self._tok, self._prompt_ids)
+        buf = self._buf
+        self._buf = []
+        n = len(buf)
+        base_tok = self.tokens - n
+        for idx, token in enumerate(buf):
+            cur = base_tok + idx + 1
+            stopped = self.detok.add(token)
+            finished = stopped or cur >= self.budget
+            delta = self.detok.delta(finished)
+            self.text += delta
+            if not finished:
+                if bool(delta) and bool(self.every) and cur >= self.check and self._loop(cur):
+                    return True
+                continue
+            if stopped:
+                self.ended = "closed"
+            elif self.every:
+                self._loop(cur)
+            return True
+        return False
+
     def add(self, token):
         self.tokens += 1
-        stopped = self.detok.add(token)
-        finished = stopped or self.tokens >= self.budget
-        delta = self.detok.delta(finished)
-        self.text += delta
-        if not finished:                   # an event (vLLM's client yields no empty-text event before the last)
-            return bool(delta) and bool(self.every) and self.tokens >= self.check and self._loop()
-        if stopped:
-            self.ended = "closed"
-        elif self.every:                   # finish "length": the budget ends the thought, one more loop check
-            self._loop()
-        return True
+        self._buf.append(token)
+        if (self._stop_ids
+                and token not in EOS and token not in self._stop_ids
+                and self.tokens < self.budget
+                and (not self.every or self.tokens < self.check)):
+            return False
+        return self._flush()
 
-    def _loop(self):
-        while self.check <= self.tokens:
+    def _loop(self, cur=None):
+        n = self.tokens if cur is None else cur
+        while self.check <= n:
             self.check += self.every
         if looping(self.text):
             self.text = self.text[:loop_cut(self.text)]
@@ -380,6 +419,8 @@ class StreamThought:
         return False
 
     def result(self):
+        if self._buf:
+            self._flush()
         return self.text, self.tokens, self.ended
 
 
@@ -546,9 +587,12 @@ class ThinkScheduler(Scheduler):
         self.last_decode = False
         self.quiet_s, self.last_prefill = quiet_s, 0.0
         self._inflight = collections.deque()
+        tok_obj = getattr(getattr(engine, "tok", None), "tok", None)
+        self._stop_token_ids = _stop_token_ids(tok_obj) if tok_obj is not None else ()
+        self._multi_stop_ids = tuple(dict.fromkeys((*EOS, *self._stop_token_ids)))
         super().__init__(engine, budget, overlap_tokens, direct)
         self.stats.update(decode_steps=0, decode_tokens=0, decode_rows_max=0, thoughts=0, think_prefills=0,
-                          cont_reads=0, cont_saved_tokens=0, lease_grows=0, lease_relocs=0)
+                          cont_reads=0, cont_saved_tokens=0, lease_grows=0, lease_relocs=0, multi_decode_launches=0)
 
     def release_lease(self, slot, kv_start):
         if slot >= 0:
@@ -649,7 +693,7 @@ class ThinkScheduler(Scheduler):
                 if prefill and inflight and not self.decoding and not self.prefills \
                         and self.pending_tokens < self.overlap_tokens:
                     prefill = False                  # as before: let more requests join the next batch
-                if prefill and (not self.decoding or self.last_decode or len(inflight) == 0):
+                if prefill and (not self.decoding or self.last_decode or len(inflight) == 0 or (len(self.decoding) <= 4 and bool(self.prefills))):
                     if not self.prefills and self.pending and self.engine.needs_chunked([self.pending[0][0]]):
                         while inflight:
                             self._retire(inflight.popleft(), overlapped=False)
@@ -658,7 +702,7 @@ class ThinkScheduler(Scheduler):
                     self.last_decode = False
                     self.last_prefill = time.perf_counter()
                 elif self.decoding and not (inflight and inflight[-1][0] == "decode"
-                                            and time.perf_counter() - self.last_prefill < self.quiet_s):
+                                            and (self.DECODE_MULTI_K > 1 or time.perf_counter() - self.last_prefill < self.quiet_s)):
                     launched = self._launch_decode(dslot)
                     dslot ^= 1
                     self.last_decode = True
@@ -793,22 +837,43 @@ class ThinkScheduler(Scheduler):
         self.stats["think_prefills"] += len(jobs)
         return ("prefill", batch, b)
 
+    DECODE_MULTI_K = 4
+
     def _launch_decode(self, slot):
         from .engine.decode import Row as DRow
-        self._ensure_kv_cap(1)
+        use_multi = (
+            self.DECODE_MULTI_K > 1
+            and bool(self._stop_token_ids)
+            and len(self._multi_stop_ids) <= 4
+            and self.engine.tp is None
+            and not any(it[0] == "decode" for it in self._inflight)
+            and not self.pending
+            and not self.prefills
+            and len(self.decoding) >= 1
+            and all(j.max_tokens - j.step >= self.DECODE_MULTI_K for j in self.decoding)
+            and all(j.kv_len + self.DECODE_MULTI_K + 1 < self.dec.max_len for j in self.decoding)
+        )
+        K = self.DECODE_MULTI_K if use_multi else 1
+        self._ensure_kv_cap(K)
+        if K > 1 and any(j.kv_len + K + 1 > j.kv_cap for j in self.decoding):
+            K = 1
         rows = []
         for i, j in enumerate(self.decoding):
             src = j.row if j.row >= 0 else -1 - int(j.ids[-1])
             rows.append(DRow(j.slot, j.kv_start, j.kv_len, j.pos, j.seed, j.step, src))
-            j.kv_len, j.pos, j.step, j.row = j.kv_len + 1, j.pos + 1, j.step + 1, i
+            if K == 1:
+                j.kv_len, j.pos, j.step, j.row = j.kv_len + 1, j.pos + 1, j.step + 1, i
         try:
-            step = self.dec.launch(rows, slot)
+            step = (self.dec.launch_multi(rows, slot, K, stop_ids=self._multi_stop_ids)
+                    if K > 1 else self.dec.launch(rows, slot))
         except Exception as e:                       # noqa: BLE001  the sequences end with the error, the loop goes on
             for j in list(self.decoding):
                 self._end(j, error=e)
             return None
         s = self.stats
-        s["decode_steps"] += 1
+        s["decode_steps"] += K
+        if K > 1:
+            s["multi_decode_launches"] += 1
         s["decode_rows_max"] = max(s["decode_rows_max"], len(rows))
         return ("decode", list(self.decoding), step)
 
@@ -826,6 +891,28 @@ class ThinkScheduler(Scheduler):
                             self.pool.release(c_slot, c_kv0)
             return
         _, jobs, step = item
+        if step.K > 1:
+            toks_kb = self.dec.finish_multi(step)
+            for i, j in enumerate(jobs):
+                if j.done:
+                    continue
+                col = [int(toks_kb[k, i]) for k in range(step.K) if int(toks_kb[k, i]) >= 0]
+                n_ran = len(col)
+                j.kv_len += n_ran
+                j.pos += n_ran
+                j.step += n_ran
+                j.row = i
+                self.stats["decode_tokens"] += n_ran
+                for ti in col:
+                    j.gen_ids.append(ti)
+                    try:
+                        if j.consumer.add(ti):
+                            self._end(j)
+                            break
+                    except Exception as e:           # noqa: BLE001
+                        self._end(j, error=e)
+                        break
+            return
         toks = self.dec.finish(step)
         self.stats["decode_tokens"] += len(jobs)
         for j, t in zip(jobs, toks):
