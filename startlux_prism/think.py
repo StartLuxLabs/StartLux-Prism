@@ -43,14 +43,17 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 
+import numpy as np
+
 from . import images as I
 from . import jevfmt as J
 from .decide import (THINK_MODE_ALIASES, THINK_MODES, THOUGHT_GENERATIONS, Decider, answer, choice_answer,
                      softmax_v11, split_none)
 from .engine.decode import EOS, Sampling
-from .engine.model import group
+from .engine.batch import Group
+from .engine.model import group, max_segs
 from .loops import loop_cut, looping
-from .prompt import HEAD, TAIL, Row
+from .prompt import HEAD, TAIL, Row, split_prompt
 from .server import Scheduler
 
 RELEASE_PREFIX = "Let me work through this carefully, step by step.\n"
@@ -411,42 +414,105 @@ class ThinkJob:
     slot: int = -1
     kv_start: int = -1
     kv_len: int = 0
+    kv_cap: int = 0
     pos: int = 0
     step: int = 0
     row: int = -1             # its row in the last decode step launched (-1: not yet in one)
     mpos: object = None       # a prompt with images: its M-RoPE positions [3, len(ids)] (prompt.Row.pos); None: text
     media: tuple = ()         # a prompt with images: (offset of its first token in ids, images.Image) per image
+    head: int = 0             # shared THINK_ROOT + evidence prefix length (0: unknown / unsplit)
+    ev_key: object = None     # THINK_ROOT PrefixCache key bytes when cacheable
     done: bool = False
     t0: float = 0.0
     t_first: float = 0.0
+    gen_ids: list = dataclasses.field(default_factory=list)
+    hold_lease: bool = False
+    cont_state: object = None
 
 
 class DecodePool:
-    """The decoding sequences' state slots and KV rows (Engine options think_seqs, think_kv_rows): a slot each, and a
-    run of rows (first fit) for its prompt and its tokens."""
+    """The decoding sequences' state slots and KV rows (Engine options think_seqs, think_kv_rows): backed by
+    Engine.arena when unified so unused capacity serves PrefixCache, else standalone."""
 
-    def __init__(self, slot0, n_slots, kv0, kv_rows):
-        self.free_slots = list(range(slot0, slot0 + n_slots))[::-1]
-        self.kv0, self.kv_rows = kv0, kv_rows
+    def __init__(self, slot0, n_slots, kv0, kv_rows, arena=None):
+        self.lock = threading.Lock()
+        self.arena = arena
+        self.max_slots = n_slots
+        self.active_slots = 0
+        self.free_slots = list(range(slot0, slot0 + n_slots))[::-1] if arena is None else []
+        self.kv0 = kv0
+        self.kv_rows = arena.kv_rows if arena is not None else kv_rows
         self.used = {}
 
     def alloc(self, n):
-        if not self.free_slots or n > self.kv_rows:
-            return None
-        pos = self.kv0
-        for start in sorted(self.used):
-            if start - pos >= n:
-                break
-            pos = max(pos, start + self.used[start])
-        else:
-            if self.kv0 + self.kv_rows - pos < n:
+        with self.lock:
+            if self.arena is not None:
+                if self.active_slots >= self.max_slots or n > self.kv_rows:
+                    return None
+                got = self.arena.lease(n, n_slots=1)
+                if got is None:
+                    return None
+                slots, pos = got
+                self.active_slots += 1
+                return slots[0], pos
+            if not self.free_slots or n > self.kv_rows:
                 return None
-        self.used[pos] = n
-        return self.free_slots.pop(), pos
+            pos = self.kv0
+            for start in sorted(self.used):
+                if start - pos >= n:
+                    break
+                pos = max(pos, start + self.used[start])
+            else:
+                if self.kv0 + self.kv_rows - pos < n:
+                    return None
+            self.used[pos] = n
+            return self.free_slots.pop(), pos
 
     def release(self, slot, kv_start):
-        del self.used[kv_start]
-        self.free_slots.append(slot)
+        with self.lock:
+            if self.arena is not None:
+                self.arena.release_lease((slot,), kv_start)
+                self.active_slots = max(0, self.active_slots - 1)
+                return
+            del self.used[kv_start]
+            self.free_slots.append(slot)
+
+    def grow(self, kv_start, new_len):
+        with self.lock:
+            if self.arena is not None:
+                return self.arena.grow_lease(kv_start, new_len)
+            old_len = self.used.get(kv_start)
+            if old_len is None or new_len > self.kv_rows:
+                return None
+            if new_len <= old_len:
+                return kv_start, False
+            end_new = kv_start + new_len
+            end_old = kv_start + old_len
+            if end_new <= self.kv0 + self.kv_rows:
+                blocked = any(
+                    ls != kv_start and ls < end_new and ls + ll > end_old
+                    for ls, ll in self.used.items()
+                )
+                if not blocked:
+                    self.used[kv_start] = new_len
+                    return kv_start, False
+            pos = self.kv0
+            for start in sorted(self.used):
+                if start - pos >= new_len:
+                    break
+                pos = max(pos, start + self.used[start])
+            else:
+                if self.kv0 + self.kv_rows - pos < new_len:
+                    return None
+            self.used[pos] = new_len
+            return pos, True
+
+    def release_kv_only(self, kv_start):
+        with self.lock:
+            if self.arena is not None:
+                self.arena.release_kv_only(kv_start)
+                return
+            self.used.pop(kv_start, None)
 
 
 # ---------------------------------------------------------------------------------------------------- scheduler
@@ -470,7 +536,8 @@ class ThinkScheduler(Scheduler):
         o = engine.opt
         if not 0 < o.think_seqs <= decoder.max_B:
             raise ValueError("Engine option think_seqs must be from 1 to the decoder's largest batch")
-        self.pool = DecodePool(engine.think_slot0, o.think_seqs, engine.think_kv0, o.think_kv_rows)
+        self.pool = DecodePool(engine.think_slot0, o.think_seqs, engine.think_kv0, o.think_kv_rows,
+                               arena=getattr(engine, "arena", None))
         self.waiting = collections.deque()           # ThinkJob without a slot yet
         self.prefills = collections.deque()          # with a slot, prefill not launched
         self.decoding = []                           # in decode steps
@@ -478,8 +545,14 @@ class ThinkScheduler(Scheduler):
         self.max_prefills = max_prefills
         self.last_decode = False
         self.quiet_s, self.last_prefill = quiet_s, 0.0
+        self._inflight = collections.deque()
         super().__init__(engine, budget, overlap_tokens, direct)
-        self.stats.update(decode_steps=0, decode_tokens=0, decode_rows_max=0, thoughts=0, think_prefills=0)
+        self.stats.update(decode_steps=0, decode_tokens=0, decode_rows_max=0, thoughts=0, think_prefills=0,
+                          cont_reads=0, cont_saved_tokens=0, lease_grows=0, lease_relocs=0)
+
+    def release_lease(self, slot, kv_start):
+        if slot >= 0:
+            self.pool.release(slot, kv_start)
 
     def think(self, job):
         """Queue a sequence to generate -> its future (the consumer's result, the sequence's timings)."""
@@ -495,7 +568,7 @@ class ThinkScheduler(Scheduler):
     def submit_async(self, rows):
         """A one-pass forward of one request's rows (batch.Group) through the queue -> future (logits, timings)."""
         f = Future()
-        self.q.put((rows, f, sum(len(r) for r in rows)))
+        self.q.put(self._make_item(rows, f))
         return f
 
     def _drain(self, block):
@@ -513,22 +586,50 @@ class ThinkScheduler(Scheduler):
                 self.pending.append(item)
                 self.pending_tokens += item[2]
 
+    INIT_LEASE_GEN = 512
+
     def _admit(self):
         with self.jobs_lock:
             while self.waiting:
                 job = self.waiting[0]
-                got = self.pool.alloc(len(job.ids) + job.max_tokens + 2)
+                init_cap = len(job.ids) + min(job.max_tokens + 2, self.INIT_LEASE_GEN)
+                got = self.pool.alloc(init_cap)
                 if got is None:
                     return
                 self.waiting.popleft()
                 job.slot, job.kv_start = got
+                job.kv_cap = init_cap
                 self.prefills.append(job)
+
+    def _ensure_kv_cap(self, extra_steps=1):
+        for j in list(self.decoding):
+            need = j.kv_len + extra_steps + 1
+            if need <= j.kv_cap:
+                continue
+            max_cap = len(j.ids) + j.max_tokens + 2
+            cur_gen = max(self.INIT_LEASE_GEN, j.kv_cap - len(j.ids))
+            target = min(max_cap, max(need, len(j.ids) + cur_gen * 3))
+            res = self.pool.grow(j.kv_start, target)
+            if res is None and target > need:
+                target = min(max_cap, need)
+                res = self.pool.grow(j.kv_start, target)
+            if res is None:
+                continue
+            new_start, relocated = res
+            self.stats["lease_grows"] += 1
+            if relocated:
+                old_start = j.kv_start
+                self.engine._apply_kv_copies([(old_start, new_start, j.kv_len)])
+                self.pool.release_kv_only(old_start)
+                j.kv_start = new_start
+                self.stats["lease_relocs"] += 1
+            j.kv_cap = target
 
     def _busy(self):
         return bool(self.pending or self.prefills or self.decoding or self.waiting)
 
     def _loop(self):
-        inflight = collections.deque()               # launched work in stream order
+        inflight = self._inflight                    # launched work in stream order
         pslot = dslot = 0
         held = False
         while True:
@@ -549,6 +650,9 @@ class ThinkScheduler(Scheduler):
                         and self.pending_tokens < self.overlap_tokens:
                     prefill = False                  # as before: let more requests join the next batch
                 if prefill and (not self.decoding or self.last_decode or len(inflight) == 0):
+                    if not self.prefills and self.pending and self.engine.needs_chunked([self.pending[0][0]]):
+                        while inflight:
+                            self._retire(inflight.popleft(), overlapped=False)
                     launched = self._launch_prefill(pslot)
                     pslot ^= 1
                     self.last_decode = False
@@ -563,35 +667,127 @@ class ThinkScheduler(Scheduler):
             if inflight and (len(inflight) >= 2 or launched is None):
                 self._retire(inflight.popleft(), overlapped=bool(inflight))
 
+    def _job_marginal(self, j, batch_keys):
+        n_full = max(1, len(j.ids) - 1)
+        if self.engine.tp is not None or j.head <= 0:
+            return n_full, 1
+        cache = self.engine.cache
+        if j.ev_key is not None and (j.ev_key in batch_keys or (cache is not None and cache.has(j.ev_key))):
+            return max(1, n_full - j.head), 1
+        ts_len = getattr(self.engine, "think_sys_len", 0)
+        if j.ev_key is not None:
+            return max(1, n_full - ts_len), 2
+        return max(1, n_full - ts_len), 1
+
     def _launch_prefill(self, slot):
-        """One batch: thinking prompts first (a long one alone), then queued requests in arrival order up to the token
-        budget."""
-        jobs, tokens = [], 0
-        while self.prefills and len(jobs) < self.max_prefills and (
-                not jobs or tokens + len(self.prefills[0].ids) <= self.budget):
-            jobs.append(self.prefills.popleft())
-            tokens += len(jobs[-1].ids)
-        batch = []
-        while self.pending and (not batch and not jobs or tokens + self.pending[0][2] <= self.budget):
+        """One batch: thinking prompts first (coalescing same-evidence thoughts), then queued requests with marginal
+        tree-token budgeting and same-evidence coalescing."""
+        if not self.prefills and self.pending and self.engine.needs_chunked([self.pending[0][0]]):
             item = self.pending.popleft()
-            batch.append(item)
-            tokens += item[2]
             self.pending_tokens -= item[2]
-        keep = [(j.ids[:-1], j.slot, j.kv_start) if j.mpos is None else
-                (j.ids[:-1], j.slot, j.kv_start, j.mpos[:, :-1], j.media) for j in jobs]
-        try:
-            b = self.engine.launch(self.engine.prepare([rows for rows, _, _ in batch], slot, keep=keep))
-        except Exception as e:                       # noqa: BLE001  every waiter of this batch gets the error
-            for _, f, _ in batch:
+            rows, f = item[0], item[1]
+            try:
+                out = self.engine.run_chunked(rows)
+                last = dict(self.engine.last, finish_to_result_ms=0.0)
+                f.set_result((out, last))
+                s = self.stats
+                s["batches"] += 1
+                s["groups"] += 1
+                s["tokens"] += last["tokens"]
+                s["max_groups"] = max(s["max_groups"], 1)
+            except Exception as e:                   # noqa: BLE001
                 f.set_exception(e)
+            return None
+
+        jobs, batch = [], []
+        tokens, reads, segs = 0, 0, 0
+        batch_keys = set()
+        max_r = self.engine.opt.max_read
+        max_s = max_segs(self.engine.max_tokens)
+        max_tok = self.engine.max_tokens
+
+        while self.prefills and len(jobs) < self.max_prefills:
+            j0 = self.prefills[0]
+            j_cost, j_ns = self._job_marginal(j0, batch_keys)
+            if jobs and (tokens + j_cost > self.budget or tokens + j_cost > max_tok or segs + j_ns > max_s):
+                break
+            j = self.prefills.popleft()
+            jobs.append(j)
+            tokens += j_cost
+            segs += j_ns
+            if j.ev_key is not None and j.ev_key not in batch_keys:
+                batch_keys.add(j.ev_key)
+                if self.prefills and len(jobs) < self.max_prefills:
+                    coa_cap = max(self.budget, min(max_tok, tokens + 2048))
+                    rest_j = collections.deque()
+                    while self.prefills:
+                        cj = self.prefills.popleft()
+                        if cj.ev_key == j.ev_key and len(jobs) < self.max_prefills:
+                            cc, cns = self._job_marginal(cj, batch_keys)
+                            if tokens + cc <= coa_cap and tokens + cc <= max_tok and segs + cns <= max_s:
+                                jobs.append(cj)
+                                tokens += cc
+                                segs += cns
+                                continue
+                        rest_j.append(cj)
+                    self.prefills = rest_j
+
+        while self.pending:
+            head_item = self.pending[0]
+            if self.engine.needs_chunked([head_item[0]]):
+                break
+            cost, nr, ns, _ = self._marginal(head_item, batch_keys)
+            if (batch or jobs) and (tokens + cost > self.budget or tokens + cost > max_tok
+                                    or reads + nr > max_r or segs + ns > max_s):
+                break
+            item = self.pending.popleft()
+            self.pending_tokens -= item[2]
+            batch.append(item)
+            tokens += cost
+            reads += nr
+            segs += ns
+            ev_key = item[5]
+            if ev_key is not None and ev_key not in batch_keys:
+                batch_keys.add(ev_key)
+                if self.pending:
+                    coa_cap = max(self.budget, min(max_tok, tokens + 2048))
+                    rest = collections.deque()
+                    while self.pending:
+                        cand = self.pending.popleft()
+                        if cand[5] == ev_key and not self.engine.needs_chunked([cand[0]]):
+                            c_cost, c_nr, c_ns, _ = self._marginal(cand, batch_keys)
+                            if (tokens + c_cost <= coa_cap and tokens + c_cost <= max_tok
+                                    and reads + c_nr <= max_r and segs + c_ns <= max_s):
+                                self.pending_tokens -= cand[2]
+                                batch.append(cand)
+                                tokens += c_cost
+                                reads += c_nr
+                                segs += c_ns
+                                continue
+                        rest.append(cand)
+                    self.pending = rest
+
+        use_keep_head = self.engine.tp is None
+        keep = [(j.ids[:-1], j.slot, j.kv_start, None if j.mpos is None else j.mpos[:, :-1],
+                 j.media, j.head if use_keep_head else 0) for j in jobs]
+        try:
+            b = self.engine.launch(self.engine.prepare([it[0] for it in batch], slot, keep=keep))
+        except Exception as e:                       # noqa: BLE001  every waiter of this batch gets the error
+            for it in batch:
+                if isinstance(it[0], Group) and it[0].cont:
+                    for c_slot, c_kv0, _, _ in it[0].cont:
+                        self.pool.release(c_slot, c_kv0)
+                it[1].set_exception(e)
             for j in jobs:
                 self._end(j, error=e)
             return None
         pos = b.plan.tables["pos"]
-        for j, s in zip(jobs, b.plan.segs[len(b.plan.segs) - len(jobs):]):
-            j.pos = int(pos[s.start + len(s.tokens) - 1]) + 1      # the prompt's last token (text, also with images:
-                                                                      # one position on every axis): the next one
-            j.kv_len, j.step, j.row = len(s.tokens), 0, -1
+        k_segs = ([b.plan.segs[si] for si in b.plan.keep_segs]
+                  if b.plan.keep_segs else b.plan.segs[len(b.plan.segs) - len(jobs):])
+        for j, s in zip(jobs, k_segs):
+            j.pos = int(pos[s.start + len(s.tokens) - 1]) + 1
+            j.kv_len = (s.kv_start - j.kv_start) + len(s.tokens)
+            j.step, j.row = 0, -1
             j.t_first = time.perf_counter()
             self.decoding.append(j)
         self.stats["think_prefills"] += len(jobs)
@@ -599,6 +795,7 @@ class ThinkScheduler(Scheduler):
 
     def _launch_decode(self, slot):
         from .engine.decode import Row as DRow
+        self._ensure_kv_cap(1)
         rows = []
         for i, j in enumerate(self.decoding):
             src = j.row if j.row >= 0 else -1 - int(j.ids[-1])
@@ -617,10 +814,16 @@ class ThinkScheduler(Scheduler):
 
     def _retire(self, item, overlapped):
         if item[0] == "prefill":
-            if item[1]:
-                self._complete(item[1], item[2], overlapped)
-            else:
-                self.engine.finish(item[2])
+            try:
+                if item[1]:
+                    self._complete(item[1], item[2], overlapped)
+                else:
+                    self.engine.finish(item[2])
+            finally:
+                for it in item[1]:
+                    if isinstance(it[0], Group) and it[0].cont:
+                        for c_slot, c_kv0, _, _ in it[0].cont:
+                            self.pool.release(c_slot, c_kv0)
             return
         _, jobs, step = item
         toks = self.dec.finish(step)
@@ -628,8 +831,10 @@ class ThinkScheduler(Scheduler):
         for j, t in zip(jobs, toks):
             if j.done:
                 continue
+            ti = int(t)
+            j.gen_ids.append(ti)
             try:
-                if j.consumer.add(int(t)):
+                if j.consumer.add(ti):
                     self._end(j)
             except Exception as e:                   # noqa: BLE001  this thought fails, the others go on
                 self._end(j, error=e)
@@ -638,7 +843,16 @@ class ThinkScheduler(Scheduler):
         j.done = True
         if j in self.decoding:
             self.decoding.remove(j)
-        if j.slot >= 0:
+        ended = getattr(j.consumer, "ended", None) if error is None else "error"
+        held = False
+        if j.hold_lease and error is None and ended == "closed" and j.slot >= 0:
+            in_next = any(it[0] == "decode" and j in it[1] for it in self._inflight)
+            fed_ids = list(j.ids) + (list(j.gen_ids) if in_next else list(j.gen_ids[:-1]))
+            if len(fed_ids) == j.kv_len:
+                j.cont_state = (j.slot, j.kv_start, j.kv_len, j.pos, fed_ids)
+                j.slot = -1
+                held = True
+        if not held and j.slot >= 0:
             self.pool.release(j.slot, j.kv_start)
             j.slot = -1
         s = self.stats
@@ -807,11 +1021,20 @@ class ThinkingDecider(Decider):
         mark(("forward", time.perf_counter()))
         out = {}
         jobs = {}
-        for it, row, p0 in zip(live, rows, p0s):
-            room = self.context - len(row.ids) - CONTEXT_MARGIN
-            if (ctl.think_mode == "always" or (ctl.think_mode == "auto" and max(p0) < ctl.gate)) and room > MIN_ROOM:
-                jobs[it.key] = self._start_thought(it, min(ctl.budget, room), ctl, media)
-        thoughts = self._finish_thoughts(live, rows, jobs, ctl) if jobs else {}
+        eng = getattr(self.sched, "engine", None)
+        cache = getattr(eng, "cache", None) if eng is not None else None
+        pinned_keys = []
+        try:
+            for it, row, p0 in zip(live, rows, p0s):
+                room = self.context - len(row.ids) - CONTEXT_MARGIN
+                if (ctl.think_mode == "always" or (ctl.think_mode == "auto" and max(p0) < ctl.gate)) and room > MIN_ROOM:
+                    jobs[it.key] = self._start_thought(it, min(ctl.budget, room), ctl, media, row=row,
+                                                       cache=cache, pinned_keys=pinned_keys)
+            thoughts = self._finish_thoughts(live, rows, jobs, ctl) if jobs else {}
+        finally:
+            if cache is not None:
+                for pk in pinned_keys:
+                    cache.unpin(pk)
         mark(("thoughts", time.perf_counter()))
         usage = {"input_tokens": 0, "output_tokens": 0}
         spans = []
@@ -860,21 +1083,56 @@ class ThinkingDecider(Decider):
                 "gate": gate, "mix": ctl.mix if th else None,
                 "total_ms": round((time.perf_counter() - t_start) * 1000, 3)}
 
-    def _start_thought(self, it, budget, ctl, media=None):
+    def _think_ev_key(self, ids, think_head, placed):
+        eng = getattr(self.sched, "engine", None)
+        cache = getattr(eng, "cache", None) if eng is not None else None
+        if cache is None or not getattr(eng, "think_sys_len", 0):
+            return None
+        ts_len = eng.think_sys_len
+        if think_head - ts_len < cache.min_tokens or len(ids) <= think_head:
+            return None
+        arr = np.asarray(ids[:think_head], dtype=np.int32)
+        if not np.array_equal(arr[:ts_len], eng.think_system):
+            return None
+        return b"\x01" + arr[ts_len:think_head].tobytes() + b"".join(im.digest for _, im in placed)
+
+    def _start_thought(self, it, budget, ctl, media=None, row=None, cache=None, pinned_keys=None):
         """Queue the question's thought; -> what _finish_thoughts needs."""
         base = self.framing.prompt(it.record)
         if media:
             base = base.replace(I.SLOT, I.IMAGE_PLACEHOLDER)
         prompt = base + self.auto.prefix
         seed = thought_seed(prompt)
-        ids, mpos, placed = self._encode(prompt, media)
+        h_text, tail_base = split_prompt(base)
+        h_ids = None
+        if not media and h_text:
+            h_ids = self.tok.encode_head(h_text)
+            ids = h_ids + self.tok.encode(tail_base + self.auto.prefix)
+            mpos, placed = None, ()
+            think_head = len(h_ids)
+        else:
+            ids, mpos, placed = self._encode(prompt, media)
+            think_head = 0
+            eng = getattr(self.sched, "engine", None)
+            if eng is not None and eng.think_sys_len and row is not None and row.head > eng.sys_len:
+                cand = row.head - eng.sys_len + eng.think_sys_len
+                if len(ids) > cand and ids[eng.think_sys_len:cand] == row.ids[eng.sys_len:row.head]:
+                    think_head = cand
+        ev_key = self._think_ev_key(ids, think_head, placed)
+        if cache is not None and ev_key is not None and pinned_keys is not None and ev_key not in pinned_keys:
+            if cache.pin(ev_key):
+                pinned_keys.append(ev_key)
         gen = "chunked" if ctl.thought_generation == "chunked" else "stream"
         t = {"base": base, "prompt": prompt, "ids": ids, "seed": seed, "budget": budget, "generation": gen,
-             "start": time.perf_counter(), "media": media}
+             "start": time.perf_counter(), "media": media, "h_text": h_text, "h_ids": h_ids,
+             "head": think_head, "ev_key": ev_key}
         if gen == "stream":
+            can_hold = (mpos is None and getattr(self.sched.engine, "tp", None) is None)
             job = ThinkJob(ids, budget, seed % (2 ** 31), StreamThought(self.tok.tok, ids, budget,
-                                                                        self.auto.chunk_tokens), mpos=mpos, media=placed)
+                                                                        self.auto.chunk_tokens),
+                           mpos=mpos, media=placed, head=think_head, ev_key=ev_key, hold_lease=can_hold)
             job.t0 = t["start"]
+            t["job"] = job
             t["future"] = self.sched.think(job)
         else:
             t["future"] = _CHUNKS.submit(self._chunks, t)
@@ -888,9 +1146,18 @@ class ThinkingDecider(Decider):
         start = end = time.perf_counter()
         while tokens < budget:
             step = min(auto.chunk_tokens, budget - tokens) if auto.chunk_tokens else budget
-            ids, mpos, placed = self._encode(t["prompt"] + text, t["media"])
+            full_text = t["prompt"] + text
+            if not t["media"] and t["h_ids"]:
+                ids = t["h_ids"] + self.tok.encode(full_text[len(t["h_text"]):])
+                mpos, placed = None, ()
+                j_head, j_ev = t["head"], t["ev_key"]
+            else:
+                ids, mpos, placed = self._encode(full_text, t["media"])
+                th = t["head"]
+                ok = th > 0 and len(ids) > th and ids[:th] == t["ids"][:th]
+                j_head, j_ev = (th, t["ev_key"]) if ok else (0, None)
             job = ThinkJob(ids, step, (t["seed"] + 7919 * rnd) % (2 ** 31), ChunkGeneration(self.tok.tok, ids, step),
-                           mpos=mpos, media=placed)
+                           mpos=mpos, media=placed, head=j_head, ev_key=j_ev)
             job.t0 = time.perf_counter()
             (g_text, g_tokens, finish), _, end = self.sched.think(job).result()
             text += g_text
@@ -914,23 +1181,70 @@ class ThinkingDecider(Decider):
         pending = {t["future"]: k for k, t in jobs.items()}
         while pending:
             done, _ = wait(list(pending), return_when="FIRST_COMPLETED")
-            for f in done:
-                k = pending.pop(f)
-                (text, tokens, ended), start, end = f.result()
-                t = jobs[k]
-                it, row = by_key[k]
-                thought, prompt = read_prompt(self.auto, t["base"], text, ended)
-                ids, mpos, placed = self._encode(prompt, t["media"])
-                rr = Row(k, row.kind, ids, row.n_options, row.order, row.record, 0, pos=mpos, images=placed)
-                out[k] = {"text": thought, "tokens": tokens, "ended": ended, "start": t["start"], "end": end,
-                          "generation": t["generation"], "read_ids": len(ids)}
-                reads[k] = (self.sched.submit_async(group([rr])), time.perf_counter(), rr)
-        for k, (f, t0, rr) in reads.items():
+            cont_keys, cont_rows, cont_meta, cont_rrs = [], [], [], []
+            full_keys, full_rrs = [], []
+            held_unused = []
+            try:
+                for f in done:
+                    k = pending.pop(f)
+                    t = jobs[k]
+                    job = t.get("job")
+                    (text, tokens, ended), start, end = f.result()
+                    cont = job.cont_state if job is not None else None
+                    if job is not None:
+                        job.cont_state = None
+                    try:
+                        it, row = by_key[k]
+                        thought, prompt = read_prompt(self.auto, t["base"], text, ended)
+                        if not t["media"] and t["h_ids"]:
+                            ids = t["h_ids"] + self.tok.encode(prompt[len(t["h_text"]):])
+                            mpos, placed = None, ()
+                            rr_head = len(t["h_ids"])
+                        else:
+                            ids, mpos, placed = self._encode(prompt, t["media"])
+                            th = t["head"]
+                            rr_head = th if (th > 0 and len(ids) > th and ids[:th] == t["ids"][:th]) else 0
+                        rr = Row(k, row.kind, ids, row.n_options, row.order, row.record, rr_head, pos=mpos, images=placed)
+                        out[k] = {"text": thought, "tokens": tokens, "ended": ended, "start": t["start"], "end": end,
+                                  "generation": t["generation"], "read_ids": len(ids)}
+                        if cont is not None:
+                            c_slot, c_kv0, c_kvlen, c_pos, fed_ids = cont
+                            if len(ids) > len(fed_ids) and ids[:len(fed_ids)] == fed_ids:
+                                cont_keys.append(k)
+                                cont_rows.append(ids[len(fed_ids):])
+                                cont_meta.append((c_slot, c_kv0, c_kvlen, c_pos))
+                                cont_rrs.append(rr)
+                                self.sched.stats["cont_reads"] += 1
+                                self.sched.stats["cont_saved_tokens"] += len(fed_ids)
+                                cont = None
+                                continue
+                        full_keys.append(k)
+                        full_rrs.append(rr)
+                    finally:
+                        if cont is not None:
+                            held_unused.append((cont[0], cont[1]))
+                if cont_keys:
+                    t_sub = time.perf_counter()
+                    fut = self.sched.submit_async(Group(cont_rows, cont=cont_meta))
+                    cont_meta = []  # ownership transferred to scheduler
+                    for idx_c, (kc, rrc) in enumerate(zip(cont_keys, cont_rrs)):
+                        reads[kc] = (fut, idx_c, t_sub, rrc)
+                if full_keys:
+                    t_sub = time.perf_counter()
+                    fut = self.sched.submit_async(group(full_rrs))
+                    for idx_f, (kf, rrf) in enumerate(zip(full_keys, full_rrs)):
+                        reads[kf] = (fut, idx_f, t_sub, rrf)
+            finally:
+                for c_slot, c_kv0, _, _ in cont_meta:
+                    self.sched.release_lease(c_slot, c_kv0)
+                for c_slot, c_kv0 in held_unused:
+                    self.sched.release_lease(c_slot, c_kv0)
+        for k, (f, idx_r, t0, rr) in reads.items():
             logits, _ = f.result()
             out[k]["after_ms"] = round((time.perf_counter() - t0) * 1000, 3)
             typ = rr.kind
             T = self.tok.temperature.get(typ, 1.0)
-            p1 = softmax_v11(logits[0][:rr.n_options], T)
+            p1 = softmax_v11(logits[idx_r][:rr.n_options], T)
             if typ in self.auto.think_temperature:
                 p1 = retemper(p1, T, self.auto.think_temperature[typ])
             out[k]["p1"] = p1

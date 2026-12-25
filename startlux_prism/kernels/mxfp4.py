@@ -15,9 +15,13 @@ import ctypes
 import os
 from typing import NamedTuple
 
+import functools
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
+
+from .cuda_ext import gpu_tag
 
 QK = 32          # MXFP4 block: one e8m0 scale per 32 inputs
 
@@ -185,6 +189,115 @@ def quantize_act(x: torch.Tensor, q: torch.Tensor, s: torch.Tensor) -> None:
     _quant_kernel[(n,)](x, q, s, n, K=k, BK=BK, num_warps=4)
 
 
+def _p2(n):
+    return 1 << (n - 1).bit_length()
+
+
+@triton.jit
+def _fold_norm_mxfp4_kernel(h_ptr, w_ptr, q_ptr, s_ptr, n_ptr, eps,
+                            parts_ptr, part_stride, psa_ptr, psw_ptr,
+                            HID: tl.constexpr, HP2: tl.constexpr, NP: tl.constexpr):
+    """Fused (optional deferred int32 fold into h) + RMSNorm + MXFP4 activation quantization."""
+    r = tl.program_id(0).to(tl.int64)
+    if r >= tl.load(n_ptr):
+        return
+    NB: tl.constexpr = HP2 // 16
+    idx = tl.arange(0, HP2)
+    m = idx < (HID // 2)
+    c0 = 2 * idx
+    c1 = c0 + 1
+    h0 = tl.load(h_ptr + r * HID + c0, mask=m, other=0.0)
+    h1 = tl.load(h_ptr + r * HID + c1, mask=m, other=0.0)
+    if NP > 0:
+        t0 = tl.load(parts_ptr + r * HID + c0, mask=m, other=0)
+        t1 = tl.load(parts_ptr + r * HID + c1, mask=m, other=0)
+        for p in tl.static_range(1, NP):
+            t0 += tl.load(parts_ptr + p * part_stride + r * HID + c0, mask=m, other=0)
+            t1 += tl.load(parts_ptr + p * part_stride + r * HID + c1, mask=m, other=0)
+        sa = tl.load(psa_ptr + r)
+        sw0 = tl.load(psw_ptr + c0, mask=m, other=0.0)
+        sw1 = tl.load(psw_ptr + c1, mask=m, other=0.0)
+        h0 = libdevice.add_rn(h0, libdevice.mul_rn(libdevice.mul_rn(t0.to(tl.float32), sa), sw0))
+        h1 = libdevice.add_rn(h1, libdevice.mul_rn(libdevice.mul_rn(t1.to(tl.float32), sa), sw1))
+        tl.store(h_ptr + r * HID + c0, h0, mask=m)
+        tl.store(h_ptr + r * HID + c1, h1, mask=m)
+    ss = tl.sum(h0 * h0 + h1 * h1, 0)
+    rstd = tl.rsqrt(ss / HID + eps)
+    w0 = tl.load(w_ptr + c0, mask=m, other=0.0)
+    w1 = tl.load(w_ptr + c1, mask=m, other=0.0)
+    v0 = (h0 * rstd * w0).to(tl.bfloat16)
+    v1 = (h1 * rstd * w1).to(tl.bfloat16)
+    a0 = tl.abs(v0).to(tl.float32).reshape(NB, 16)
+    a1 = tl.abs(v1).to(tl.float32).reshape(NB, 16)
+    amax = tl.maximum(tl.max(a0, 1), tl.max(a1, 1))
+    e = tl.minimum(tl.maximum(tl.ceil(tl.log2(tl.maximum(amax, 1e-30) / 6.0)), -127.0), 127.0)
+    sc = tl.exp2(e)
+    sc0 = tl.reshape(tl.broadcast_to(sc[:, None], (NB, 16)), (HP2,))
+    q0 = _code(v0, sc0)
+    q1 = _code(v1, sc0)
+    tl.store(q_ptr + r * (HID // 2) + idx, (q0 | (q1 << 4)).to(tl.uint8), mask=m)
+    sb = tl.arange(0, NB)
+    tl.store(s_ptr + r * (HID // 32) + sb, (e.to(tl.int32) + 127).to(tl.uint8), mask=sb < (HID // 32))
+
+
+@triton.jit
+def _swiglu_mxfp4_kernel(gu_ptr, q_ptr, s_ptr, n_ptr, FF: tl.constexpr, BK: tl.constexpr):
+    """Fused SwiGLU(gate|up) + MXFP4 activation quantization with 2D grid (rows, FF // BK)."""
+    t = tl.program_id(0).to(tl.int64)
+    cb = tl.program_id(1)
+    if t >= tl.load(n_ptr):
+        return
+    NB: tl.constexpr = BK // 32
+    H: tl.constexpr = BK // 2
+    k0 = cb * BK
+    idx = tl.arange(0, H)
+    c0 = k0 + 2 * idx
+    c1 = c0 + 1
+    base = t * 2 * FF
+    g0 = tl.load(gu_ptr + base + c0).to(tl.float32)
+    u0 = tl.load(gu_ptr + base + FF + c0).to(tl.float32)
+    g1 = tl.load(gu_ptr + base + c1).to(tl.float32)
+    u1 = tl.load(gu_ptr + base + FF + c1).to(tl.float32)
+    v0 = (g0 / (1.0 + tl.exp(-g0)) * u0).to(tl.bfloat16)
+    v1 = (g1 / (1.0 + tl.exp(-g1)) * u1).to(tl.bfloat16)
+    a0 = tl.abs(v0).to(tl.float32).reshape(NB, 16)
+    a1 = tl.abs(v1).to(tl.float32).reshape(NB, 16)
+    amax = tl.maximum(tl.max(a0, 1), tl.max(a1, 1))
+    e = tl.minimum(tl.maximum(tl.ceil(tl.log2(tl.maximum(amax, 1e-30) / 6.0)), -127.0), 127.0)
+    sc = tl.exp2(e)
+    sc0 = tl.reshape(tl.broadcast_to(sc[:, None], (NB, 16)), (H,))
+    q0 = _code(v0, sc0)
+    q1 = _code(v1, sc0)
+    tl.store(q_ptr + t * (FF // 2) + k0 // 2 + idx, (q0 | (q1 << 4)).to(tl.uint8))
+    tl.store(s_ptr + t * (FF // 32) + k0 // 32 + tl.arange(0, NB), (e.to(tl.int32) + 127).to(tl.uint8))
+
+
+def fold_norm_mxfp4(h, w, q, s, n, rows, eps, parts=None, pending=None):
+    """Fused optional KQ.fold + RMSNorm + MXFP4 activation quantizer (bit-identical to unfused)."""
+    if pending and getattr(pending, "sync", None) is not None:
+        from . import quant as KQ
+        KQ.fold(h, parts, pending, n, rows)
+        pending = None
+    HID = h.shape[1]
+    HP2 = _p2(HID // 2)
+    if pending:
+        pbuf = pending.parts if pending.parts is not None else parts
+        _fold_norm_mxfp4_kernel[(rows,)](
+            h, w, q, s, n, eps, pbuf, pbuf.stride(0), pending.a_s, pending.w_s,
+            HID=HID, HP2=HP2, NP=pending.n, num_warps=8)
+    else:
+        _fold_norm_mxfp4_kernel[(rows,)](
+            h, w, q, s, n, eps, h, 0, h, h,
+            HID=HID, HP2=HP2, NP=0, num_warps=8)
+
+
+def swiglu_mxfp4(gu, q, s, n, rows):
+    """Fused SwiGLU(gu [rows, 2*FF]) -> MXFP4 q [rows, FF/2], s [rows, FF/32]."""
+    FF = gu.shape[1] // 2
+    BK = 512 if (rows >= 8 and FF % 512 == 0) else (256 if FF % 256 == 0 else 32)
+    _swiglu_mxfp4_kernel[(rows, FF // BK)](gu, q, s, n, FF=FF, BK=BK, num_warps=4)
+
+
 # --------------------------------------------------------------------- GEMM
 # --------------------------------------------------------------------- CUTLASS (SM120/121, opt-in)
 _CUTLASS = None
@@ -241,9 +354,45 @@ def cutlass_prepare(w):
 
 
 
+@functools.lru_cache(None)
+def _is_pro6000():
+    return gpu_tag() == "rtxpro6000blackwellserveredition"
+
+
 def pick(M, N, K, epi=0):
     """(BM, BN, BK, GROUP_M, warps, stages) for a projection shape; BK fixed per (N, K) keeps the K order, and so the
     output bits, the same for every M.  A small heuristic; shape tables can replace it."""
+    if _is_pro6000():
+        bk512 = K >= 512 and K % 512 == 0
+        bk256 = K >= 256 and K % 256 == 0
+        bk_fb = 256 if bk256 else (128 if K >= 128 and K % 128 == 0 else 64)
+        if N >= 8192:
+            if bk512:
+                if M <= 16:
+                    return (16, 64, 512, 1, 4, 2)
+                if M <= 32:
+                    return (32, 64, 512, 1, 4, 2)
+                if M <= 64:
+                    return (64, 64, 512, 1, 8, 3)
+            if M <= 32 and bk256:
+                return (16, 128, 256, 8, 4, 3)
+            if M <= 192 and bk256:
+                return (64, 128, 256, 4, 4, 3)
+            if M <= 256:
+                return (64, 128, bk_fb, 4, 8, 3)
+            return (128, 128, bk_fb, 4, 8, 3)
+        if bk512:
+            if M <= 32:
+                return (32, 32, 512, 1, 4, 4)
+            if M <= 64:
+                return (64, 32, 512, 1, 4, 4)
+            if M <= 128:
+                return (64, 64, 512, 1, 8, 3)
+        if M <= 64:
+            return (64, 64, min(128, bk_fb), 4, 8, 3)
+        if M <= 256:
+            return (64, 128, bk_fb, 4, 4 if bk256 else 8, 3)
+        return (128, 128, bk_fb, 4, 8, 3)
     if N >= 8192:
         if M <= 64:
             return (64, 64, 128, 8, 8, 3)
@@ -267,21 +416,24 @@ def _gemm_kernel(a_ptr, as_ptr, b_ptr, bs_ptr, c_ptr, h_ptr, M, N: tl.constexpr,
     gid = pid // per_group
     first_m = gid * GROUP_M
     gm = min(num_m - first_m, GROUP_M)
-    pid_m = first_m + (pid % gm)
+    pid_m = first_m + ((pid % per_group) % gm)
     pid_n = (pid % per_group) // gm
     rm = pid_m * BM + tl.arange(0, BM)
     rn = pid_n * BN + tl.arange(0, BN)
     rk = tl.arange(0, BK // 2)
     rs = tl.arange(0, BK // 32)
     mm = rm < M
+    nm = rn < N
     acc = tl.zeros((BM, BN), dtype=tl.float32)
     for k0 in range(0, K, BK):
         a = tl.load(a_ptr + rm[:, None] * (K // 2) + (k0 // 2 + rk)[None, :], mask=mm[:, None], other=0)
         asc = tl.load(as_ptr + rm[:, None] * (K // 32) + (k0 // 32 + rs)[None, :], mask=mm[:, None], other=0)
-        b = tl.load(b_ptr + rn[None, :] * (K // 2) + (k0 // 2 + rk)[:, None])
-        bsc = tl.load(bs_ptr + rn[:, None] * (K // 32) + (k0 // 32 + rs)[None, :])
+        b = tl.load(b_ptr + rn[None, :] * (K // 2) + (k0 // 2 + rk)[:, None], mask=nm[None, :], other=0,
+                    eviction_policy="evict_first")
+        bsc = tl.load(bs_ptr + rn[:, None] * (K // 32) + (k0 // 32 + rs)[None, :], mask=nm[:, None], other=0,
+                      eviction_policy="evict_first")
         acc = tl.dot_scaled(a, asc, "e2m1", b, bsc, "e2m1", acc=acc, out_dtype=tl.float32)
-    mask = mm[:, None] & (rn[None, :] < N)
+    mask = mm[:, None] & nm[None, :]
     if EPI:
         prev = tl.load(h_ptr + rm[:, None] * OUTS + rn[None, :], mask=mask, other=0.0)
         tl.store(h_ptr + rm[:, None] * OUTS + rn[None, :], prev + acc, mask=mask)
@@ -295,7 +447,11 @@ def gemm(a_q, a_s, w: MX4, out, n_rows, epi=0, out_stride=None):
     M, K = n_rows, w.k
     N = w.n
     lib = _cutlass()
-    if (lib is not None and w.cs is not None and M >= CUTLASS_MIN_ROWS and out.stride(0) == N
+    min_cutlass = (
+        (192 if N >= 8192 else (320 if K >= 512 and K % 512 == 0 else CUTLASS_MIN_ROWS))
+        if _is_pro6000() else CUTLASS_MIN_ROWS
+    )
+    if (lib is not None and w.cs is not None and M >= min_cutlass and out.stride(0) == N
             and a_q.is_contiguous() and a_s.is_contiguous()):
         key = (M, K, a_q.device.index)
         sfa = _CUTLASS_SFA.get(key)

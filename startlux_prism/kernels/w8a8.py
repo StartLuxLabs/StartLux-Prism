@@ -56,7 +56,7 @@ def _w8a8_kernel(a_ptr, as_ptr, w_ptr, ws_ptr, out_ptr, outs_ptr, n_rows_ptr, M,
         for kk in range(0, K, BK):
             a = tl.load(a_p, mask=(rm < M)[:, None], other=0)
             w = tl.load(w_p, mask=nm[None, :], other=0)
-            acc3 = tl.dot(a, w, acc3)
+            acc3 = tl.dot(a, w, acc3, out_dtype=tl.int32)
             a_p += BK
             w_p += BK
         tl.store(out_ptr + rm[:, None] * stride_om + rn[None, :], acc3, mask=(rm < live)[:, None] & nm[None, :])
@@ -68,7 +68,7 @@ def _w8a8_kernel(a_ptr, as_ptr, w_ptr, ws_ptr, out_ptr, outs_ptr, n_rows_ptr, M,
         for kk in range(0, KS, BK):
             a = tl.load(a_p, mask=(rm < M)[:, None], other=0)
             w = tl.load(w_p, mask=nm[None, :], other=0)
-            acci = tl.dot(a, w, acci)
+            acci = tl.dot(a, w, acci, out_dtype=tl.int32)
             a_p += BK
             w_p += BK
         sa = tl.load(as_ptr + rm * G + g)

@@ -54,14 +54,14 @@ def _conv_prep_kernel(proj_ptr, P, convw_ptr, hist_ptr, conv_arena_ptr, arena_la
             tap = tl.load(save_ptr + i * 3 + 1)
             code = tl.load(save_ptr + i * 3 + 2)
             if code >= 0:
-                xs = tl.load(proj_ptr + code * P + cs).to(tl.float32)
+                xs = tl.load(proj_ptr + code.to(tl.int64) * P + cs).to(tl.float32)
             elif code <= -2:
-                row = -code - 2
+                row = (-code - 2).to(tl.int64)
                 xs = tl.load(conv_arena_ptr + (row // (KW - 1)) * arena_slot_stride + arena_layer_stride
                              + (row % (KW - 1)) * CONV + cs)
             else:
                 xs = tl.zeros([D], dtype=tl.float32)
-            tl.store(conv_arena_ptr + slot * arena_slot_stride + arena_layer_stride + tap * CONV + cs, xs)
+            tl.store(conv_arena_ptr + slot.to(tl.int64) * arena_slot_stride + arena_layer_stride + tap * CONV + cs, xs)
     if grp == 2 * HK + HV:
         hv = tl.arange(0, HVP)
         hm = hv < HV
@@ -80,9 +80,9 @@ def _conv_prep_kernel(proj_ptr, P, convw_ptr, hist_ptr, conv_arena_ptr, arena_la
     for j in tl.static_range(KW - 1):
         code = tl.load(hist_ptr + t * (KW - 1) + j, mask=tm, other=-1)
         w = tl.load(convw_ptr + c * KW + j)[None, :]
-        x = tl.load(proj_ptr + code[:, None] * P + c[None, :], mask=m2 & (code >= 0)[:, None], other=0.0)
+        x = tl.load(proj_ptr + code[:, None].to(tl.int64) * P + c[None, :], mask=m2 & (code >= 0)[:, None], other=0.0)
         acc += w * x.to(tl.float32)
-        row = tl.maximum(-code - 2, 0)               # slot * (KW-1) + tap row in the conv arena (this layer)
+        row = tl.maximum(-code - 2, 0).to(tl.int64)  # slot * (KW-1) + tap row in the conv arena (this layer)
         xa = tl.load(conv_arena_ptr + (row // (KW - 1))[:, None] * arena_slot_stride + arena_layer_stride +
                      (row % (KW - 1))[:, None] * CONV + c[None, :], mask=m2 & (code <= -2)[:, None], other=0.0)
         acc += w * xa
@@ -350,7 +350,10 @@ def conv_prep(proj, convw, hist, conv_arena, gdn_layer, dt_bias, a, q, k, v, g, 
 # 32-request batch with value tiles twice as wide (the profiler's kernel times).  A tile only splits independent value
 # columns, so every choice gives the same bits.  STARTLUX_PRISM_<NAME> overrides.
 LAUNCH = dict(INTRA_WARPS=4, OUT_BV=64, OUT_WARPS=4, OUT_NS=2, HREC_BV=32, HREC_NS=3, HREC_WARPS=4)
-LAUNCH_BY_GPU = {"h200": dict(OUT_BV=128, OUT_NS=1, HREC_BV=64, HREC_NS=2)}
+LAUNCH_BY_GPU = {
+    "h200": dict(OUT_BV=128, OUT_NS=1, HREC_BV=64, HREC_NS=2),
+    "rtxpro6000blackwellserveredition": dict(HREC_BV=64, HREC_NS=2),
+}
 
 
 @functools.lru_cache(None)
