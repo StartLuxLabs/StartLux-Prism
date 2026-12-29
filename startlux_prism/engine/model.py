@@ -534,10 +534,8 @@ class Engine:
         else:
             buf.update(x=z(T, cfg.hidden, dtype=bf), delta=z(T, cfg.hidden, dtype=bf), act=z(T, cfg.ffn, dtype=bf),
                        xr=z(R, cfg.hidden, dtype=bf), deltar=z(R, cfg.hidden, dtype=bf), actr=z(R, cfg.ffn, dtype=bf))
-        if self.mxfp4:                               # MLP: bf16 norm inputs and their MXFP4 blocks
-            buf.update(x=z(Tm, cfg.hidden, dtype=bf), act=z(Tm, cfg.ffn, dtype=bf),
-                       xr=z(R, cfg.hidden, dtype=bf), actr=z(R, cfg.ffn, dtype=bf),
-                       aq4=z(Tm, cfg.hidden // 2, dtype=torch.uint8), as4=z(Tm, cfg.hidden // 32, dtype=torch.uint8),
+        if self.mxfp4:                               # MLP: MXFP4 activation blocks (fused norm/SwiGLU quant)
+            buf.update(aq4=z(Tm, cfg.hidden // 2, dtype=torch.uint8), as4=z(Tm, cfg.hidden // 32, dtype=torch.uint8),
                        fq4=z(Tm, cfg.ffn // 2, dtype=torch.uint8), fs4=z(Tm, cfg.ffn // 32, dtype=torch.uint8),
                        aq4r=z(R, cfg.hidden // 2, dtype=torch.uint8), as4r=z(R, cfg.hidden // 32, dtype=torch.uint8),
                        fq4r=z(R, cfg.ffn // 2, dtype=torch.uint8), fs4r=z(R, cfg.ffn // 32, dtype=torch.uint8))
@@ -856,14 +854,15 @@ class Engine:
                 self._q8_input(KQ.rows_q8, T, mix, lw["o_inv"], mq, as_, c["tok"], T)
                 pend = self._out_proj(mq, as_, lw["o_q"], lw["o_s"], h, c["tok"], parts, pd, T)
             if mxfp4:
-                KQ.fold(h, parts, pend, c["tok"], T)
-                pend = None             # folded: the next layer's norm must not add these partial sums again
                 if self.mlp_chunk and T > self.mlp_chunk:
+                    KQ.fold(h, parts, pend, c["tok"], T)
+                    pend = None
                     for t0 in range(0, T, self.mlp_chunk):
                         rows = min(self.mlp_chunk, T - t0)
                         self._mlp_mxfp4(lw, b, h[t0:t0 + rows], rows, cfg, self._cnt(rows))
                 else:
-                    self._mlp_mxfp4(lw, b, h, T, cfg, c["tok"])
+                    self._mlp_mxfp4(lw, b, h, T, cfg, c["tok"], parts=parts, pending=pend)
+                    pend = None
             else:
                 KQ.norm_q8(h, lw["post_norm_s"], xq, as_, c["tok"], T, cfg.eps, parts=parts, pending=pend)
                 KW.gemm(xq, as_, lw["gu_q"], lw["gu_s"], b["gu"][:T], c["tok"], cfg.hidden, pdl=pd)
@@ -889,12 +888,10 @@ class Engine:
         self._q8_input(KQ.rows_q8, R, b["mixr"], lw["o_inv"], mq, as_, c["read"], R)
         pend = self._out_proj(mq, as_, lw["o_q"], lw["o_s"], b["hr"], c["read"], parts, pd, R)
         if mxfp4:
-            KQ.fold(b["hr"], parts, pend, c["read"], R)
-            KE.add_norm(b["hr"], None, lw["post_norm_fp4"], b["xr"], c["read"], R, cfg.eps, add=False)
-            KQ4.quantize_act(b["xr"][:R], b["aq4r"][:R], b["as4r"][:R])
+            KQ4.fold_norm_mxfp4(b["hr"], lw["post_norm_fp4"], b["aq4r"][:R], b["as4r"][:R], c["read"], R, cfg.eps,
+                                parts=parts, pending=pend)
             KQ4.gemm(b["aq4r"][:R], b["as4r"][:R], lw["gu_mx4"], b["gur"][:R], R, epi=0)
-            KE.swiglu(b["gur"], b["actr"], c["read"], R)
-            KQ4.quantize_act(b["actr"][:R], b["fq4r"][:R], b["fs4r"][:R])
+            KQ4.swiglu_mxfp4(b["gur"], b["fq4r"][:R], b["fs4r"][:R], c["read"], R)
             KQ4.gemm(b["fq4r"][:R], b["fs4r"][:R], lw["down_mx4"], b["hr"], R, epi=1)
         else:
             KQ.norm_q8(b["hr"], lw["post_norm_s"], xq, as_, c["read"], R, cfg.eps, parts=parts, pending=pend)
@@ -917,13 +914,12 @@ class Engine:
         finally:
             self._join_side()
 
-    def _mlp_mxfp4(self, lw, b, out_h, rows, cfg, tok):
-        """One layer's MLP over `rows` tokens: norm -> FP4 gate|up -> SwiGLU -> FP4 down (added into out_h)."""
-        KE.add_norm(out_h, None, lw["post_norm_fp4"], b["x"][:rows], tok, rows, cfg.eps, add=False)
-        KQ4.quantize_act(b["x"][:rows], b["aq4"][:rows], b["as4"][:rows])
+    def _mlp_mxfp4(self, lw, b, out_h, rows, cfg, tok, parts=None, pending=None):
+        """One layer's MLP over `rows` tokens: fused fold+norm+FP4 -> gate|up -> fused SwiGLU+FP4 -> down."""
+        KQ4.fold_norm_mxfp4(out_h, lw["post_norm_fp4"], b["aq4"][:rows], b["as4"][:rows], tok, rows, cfg.eps,
+                            parts=parts, pending=pending)
         KQ4.gemm(b["aq4"][:rows], b["as4"][:rows], lw["gu_mx4"], b["gu"][:rows], rows, epi=0)
-        KE.swiglu(b["gu"], b["act"], tok, rows)
-        KQ4.quantize_act(b["act"][:rows], b["fq4"][:rows], b["fs4"][:rows])
+        KQ4.swiglu_mxfp4(b["gu"], b["fq4"][:rows], b["fs4"][:rows], tok, rows)
         KQ4.gemm(b["fq4"][:rows], b["fs4"][:rows], lw["down_mx4"], out_h, rows, epi=1)
 
     def _head_mxfp4_i8(self, R):
