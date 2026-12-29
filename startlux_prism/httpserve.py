@@ -8,10 +8,15 @@ buffered file objects - a few hundred microseconds per request in this interpret
 from __future__ import annotations
 
 import errno
+import itertools
 import socket
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+
+_REQ_PREFIX = uuid.uuid4().hex[:20]
+_REQ_SEQ = itertools.count(1)
 
 REASONS = {200: "OK", 400: "Bad Request", 404: "Not Found", 411: "Length Required", 413: "Payload Too Large",
            422: "Unprocessable Entity", 431: "Request Header Fields Too Large", 500: "Internal Server Error",
@@ -21,8 +26,9 @@ MAX_BODY = 64 << 20
 
 
 def _response(status, body):
+    rid = f"{_REQ_PREFIX}{next(_REQ_SEQ):012x}"
     return (f"HTTP/1.1 {status} {REASONS.get(status, '')}\r\nContent-Type: application/json\r\n"
-            f"Content-Length: {len(body)}\r\nx-typesafe-request-id: {uuid.uuid4().hex}\r\n\r\n").encode() + body
+            f"Content-Length: {len(body)}\r\nx-typesafe-request-id: {rid}\r\n\r\n").encode() + body
 
 
 def _connection(conn, handle):
@@ -87,12 +93,13 @@ def more_files():
         pass
 
 
-def serve(host, port, handle, backlog=1024):
+def serve(host, port, handle, backlog=1024, max_workers=256):
     more_files()
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((host, port))
     srv.listen(backlog)
+    pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="http-worker")
     while True:
         try:
             conn, _ = srv.accept()
@@ -103,6 +110,6 @@ def serve(host, port, handle, backlog=1024):
             raise
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)   # responses must not wait for delayed ACKs
         try:
-            threading.Thread(target=_connection, args=(conn, handle), daemon=True).start()
-        except RuntimeError:                     # no thread for it: drop this connection, keep serving
+            pool.submit(_connection, conn, handle)
+        except RuntimeError:                     # pool saturated/shutting down: drop this connection, keep serving
             conn.close()
