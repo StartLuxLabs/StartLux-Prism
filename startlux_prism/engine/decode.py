@@ -81,6 +81,7 @@ class Step:
     B: int
     slot: int
     t_launch: float
+    K: int = 1
 
 
 def load_head(gguf_path):
@@ -172,10 +173,10 @@ class Decoder:
                      hq=z(B, cfg.hidden, dtype=torch.int8), hs=z(B, cfg.hidden // KD.HEAD_G))
         else:
             b.update(x=z(B, cfg.hidden, dtype=bf), delta=z(B, cfg.hidden, dtype=bf), act=z(B, cfg.ffn, dtype=bf))
-        if e.mxfp4:                                  # MXFP4 MLP: quantizer inputs and outputs
-            b.update(x4=z(B, cfg.hidden, dtype=bf), aq4=z(B, cfg.hidden // 2, dtype=torch.uint8),
+        if e.mxfp4:                                  # MXFP4 MLP: fused norm/SwiGLU quantizer outputs
+            b.update(aq4=z(B, cfg.hidden // 2, dtype=torch.uint8),
                      as4=z(B, cfg.hidden // 32, dtype=torch.uint8),
-                     act4=z(B, cfg.ffn, dtype=bf), fq4=z(B, cfg.ffn // 2, dtype=torch.uint8),
+                     fq4=z(B, cfg.ffn // 2, dtype=torch.uint8),
                      fs4=z(B, cfg.ffn // 32, dtype=torch.uint8))
         if self.attn == "split":
             self.attn_scratch = KD.attn_scratch(B, self.max_len, cfg, dev)
@@ -198,7 +199,10 @@ class Decoder:
         else:
             self._stage = [torch.zeros(off, dtype=i32).pin_memory() for _ in range(2)]
         self._stage_np = [x.numpy() for x in self._stage]
+        self.max_K = 4
+        b["tok_multi"] = z(self.max_K, B, dtype=i32)
         self._tok_host = [torch.zeros(B, dtype=i32).pin_memory() for _ in range(2)]
+        self._tok_multi_host = [torch.zeros(self.max_K, B, dtype=i32).pin_memory() for _ in range(2)]
         self._done = [torch.cuda.Event() for _ in range(2)]
 
     # ------------------------------------------------------------------ forward
@@ -246,7 +250,7 @@ class Decoder:
         cfg, e, b, n = self.cfg, self.eng, self.buf, self.n
         h, parts, aq, as_ = b["h"], b.get("parts"), b["aq"], b["as_"]
         if mxfp4:
-            x4, aq4, as4, act4, fq4, fs4 = b["x4"], b["aq4"], b["as4"], b["act4"], b["fq4"], b["fs4"]
+            aq4, as4, fq4, fs4 = b["aq4"], b["as4"], b["fq4"], b["fs4"]
         if self.tp is not None:
             self.tp.begin(B)
         pend = None
@@ -271,12 +275,9 @@ class Decoder:
                 self._q8_input(KQ.rows_q8, B, mix, lw["o_inv"], mq, as_, n, B)
                 pend = self._out_proj(mq, as_, lw["o_q"], lw["o_s"], h, n, parts, pd, B)
             if mxfp4:
-                KQ.fold(h, parts, pend, n, B)
-                KE.add_norm(h, None, lw["post_norm_fp4"], x4, n, B, cfg.eps, add=False)
-                KQ4.quantize_act(x4[:B], aq4[:B], as4[:B])
+                KQ4.fold_norm_mxfp4(h, lw["post_norm_fp4"], aq4[:B], as4[:B], n, B, cfg.eps, parts=parts, pending=pend)
                 KQ4.gemm(aq4[:B], as4[:B], lw["gu_mx4"], b["gu"][:B], B, epi=0)
-                KE.swiglu(b["gu"], act4, n, B)
-                KQ4.quantize_act(act4[:B], fq4[:B], fs4[:B])
+                KQ4.swiglu_mxfp4(b["gu"], fq4[:B], fs4[:B], n, B)
                 KQ4.gemm(fq4[:B], fs4[:B], lw["down_mx4"], h, B, epi=1)
                 pend = None
             else:
@@ -471,6 +472,38 @@ class Decoder:
         """Wait for a launched step: the sampled token of each row (numpy int32)."""
         self._done[step.slot].synchronize()
         return self._tok_host[step.slot][:len(step.rows)].numpy().copy()
+
+    @torch.no_grad()
+    def launch_multi(self, rows, slot, K, stop_ids=EOS):
+        """Queue K consecutive GPU-resident decode steps for `rows` with stop-token freeze between replays."""
+        n = len(rows)
+        if not 0 < n <= self.max_B:
+            raise ValueError(f"{n} rows for a decode step (1 to {self.max_B})")
+        if not 1 <= K <= self.max_K:
+            raise ValueError(f"K={K} out of 1..{self.max_K}")
+        B = next(b for b in DEC_BUCKETS if b >= n)
+        t0 = time.perf_counter()
+        self._stage_rows(rows, slot)
+        self._tabs.copy_(self._stage[slot], non_blocking=True)
+        g = self._graph(B) if self.graphs else None
+        t = self.t
+        tm = self.buf["tok_multi"]
+        for k in range(K):
+            if g is not None:
+                g.replay()
+            else:
+                self._forward(B)
+            KD.advance_step(self.buf["tok_out"], tm, k, self.max_B,
+                            t["src"], t["pos"], t["slot"], t["kvrow"], t["kvl"], t["step"],
+                            t["blocks"], self.n, B, stop_ids=stop_ids)
+        self._tok_multi_host[slot][:K, :n].copy_(tm[:K, :n], non_blocking=True)
+        self._done[slot].record()
+        return Step(rows, B, slot, t0, K=K)
+
+    def finish_multi(self, step):
+        """Wait for a K-step launch: [K, n] int32 array (-1 for sub-steps after a row froze on stop token)."""
+        self._done[step.slot].synchronize()
+        return self._tok_multi_host[step.slot][:step.K, :len(step.rows)].numpy().copy()
 
     def logits(self, n):
         """The last step's logits of its first n rows (tests)."""
