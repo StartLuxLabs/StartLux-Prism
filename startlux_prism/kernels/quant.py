@@ -312,18 +312,18 @@ def _rows_q8_kernel(x_ptr, inv_s_ptr, q_ptr, s_ptr, n_ptr, amax_ptr, ep_ptr, w0,
 # ---- W4A8 (kernels/w4a8.py): one scale per 256 inputs, no smoothing (the weights are the file's own values), and
 # the sum of each 32 int8 values (for Q4_K's mins).  The same producers otherwise.
 @triton.jit
-def _store_g(y, q_ptr, s_ptr, xs_ptr, row, M, K: tl.constexpr, KP: tl.constexpr):
-    """y [KP] fp32 (zero past K) -> row `row` of q int8 [M, K], s fp32 [K / 256, M] and xs int8 [K / 256, M, 16]: per
-    256 inputs the scale and the sums S of the eight groups of 32 (|S| <= 32 * 127), split as eight S & 63 then eight
-    S >> 6 (super-block-major, as the GEMM reads them)."""
+def _store_g(y, q_ptr, s_ptr, xs_ptr, row, M, K: tl.constexpr, KP: tl.constexpr, OFF: tl.constexpr = 0):
+    """y [KP] fp32 from column OFF (a multiple of 256, zero past K) -> row `row` of q int8 [M, K],
+    s fp32 [K / 256, M] and xs int8 [K / 256, M, 16]. Each group of 256 has one scale and eight sums S of
+    32 values (|S| <= 32 * 127), split as eight S & 63 then eight S >> 6 (super-block-major)."""
     yg = tl.reshape(y, (KP // 256, 256))
     scale = libdevice.div_rn(tl.maximum(tl.max(tl.abs(yg), 1), 1e-10), 127.0)     # IEEE divisions, as the reference
     qv = libdevice.rint(libdevice.div_rn(yg, scale[:, None])).to(tl.int8)
-    gi = tl.arange(0, KP // 256)
+    gi = OFF // 256 + tl.arange(0, KP // 256)
     c = gi[:, None] * 256 + tl.arange(0, 256)[None, :]
     tl.store(q_ptr + row * K + c, qv, mask=c < K)
     tl.store(s_ptr + gi * M + row, scale, mask=gi < K // 256)
-    si = tl.arange(0, KP // 32)
+    si = OFF // 32 + tl.arange(0, KP // 32)
     sums = tl.sum(tl.reshape(qv.to(tl.int32), (KP // 32, 32)), 1)
     o = ((si // 8) * M + row) * 16 + si % 8
     tl.store(xs_ptr + o, (sums & 63).to(tl.int8), mask=si < K // 32)
@@ -366,17 +366,26 @@ def _gated_norm_g_kernel(o_ptr, z_ptr, P, Z_OFF, w_ptr, q_ptr, s_ptr, xs_ptr, n_
 
 
 @triton.jit
-def _swiglu_g_kernel(gu_ptr, q_ptr, s_ptr, xs_ptr, n_ptr, M, FF: tl.constexpr, FP: tl.constexpr, PDL: tl.constexpr):
+def _swiglu_g_piece(row, q_ptr, s_ptr, xs_ptr, t, M, FF: tl.constexpr, OFF: tl.constexpr, P: tl.constexpr):
+    c = OFF + tl.arange(0, P)
+    m = c < FF
+    g = tl.load(row + c, mask=m, other=0.0).to(tl.float32)
+    u = tl.load(row + FF + c, mask=m, other=0.0).to(tl.float32)
+    _store_g(g / (1.0 + tl.exp(-g)) * u, q_ptr, s_ptr, xs_ptr, t, M, FF, P, OFF)
+
+
+@triton.jit
+def _swiglu_g_kernel(gu_ptr, q_ptr, s_ptr, xs_ptr, n_ptr, M, FF: tl.constexpr, P1: tl.constexpr,
+                     P2: tl.constexpr, PDL: tl.constexpr):
     if PDL:                                          # sm_90 and later (_pdl)
         tl.extra.cuda.gdc_launch_dependents()
     t = tl.program_id(0).to(tl.int64)
     if t >= tl.load(n_ptr):
         return
-    c = tl.arange(0, FP)
-    m = c < FF
-    g = tl.load(gu_ptr + t * 2 * FF + c, mask=m, other=0.0).to(tl.float32)
-    u = tl.load(gu_ptr + t * 2 * FF + FF + c, mask=m, other=0.0).to(tl.float32)
-    _store_g(g / (1.0 + tl.exp(-g)) * u, q_ptr, s_ptr, xs_ptr, t, M, FF, FP)
+    row = gu_ptr + t * 2 * FF
+    _swiglu_g_piece(row, q_ptr, s_ptr, xs_ptr, t, M, FF, 0, P1)
+    if P2:
+        _swiglu_g_piece(row, q_ptr, s_ptr, xs_ptr, t, M, FF, P1, P2)
 
 
 @triton.jit
@@ -401,9 +410,15 @@ def gated_norm_g(o, proj, z_off, w, q, s, xs, n, T, cfg):
                                HP=_p2(cfg.v_heads), D=cfg.gdn_dim, PDL=_pdl(), num_warps=8)
 
 
-def swiglu_g(gu, q, s, xs, n, T):
+def swiglu_g(gu, q, s, xs, n, T, *, split=True):
     FF = q.shape[1]
-    _swiglu_g_kernel[(T,)](gu, q, s, xs, n, s.shape[1], FF=FF, FP=_p2(FF), PDL=_pdl(), num_warps=16)
+    # Split only when it saves lanes and keeps every 256-value group intact (27B: 16,384 + 1,024).
+    P1 = 1 << (FF.bit_length() - 1)
+    if split and FF % 256 == 0 and 0 < FF - P1 <= P1 // 2:
+        P2 = _p2(FF - P1)
+    else:
+        P1, P2 = _p2(FF), 0
+    _swiglu_g_kernel[(T,)](gu, q, s, xs, n, s.shape[1], FF=FF, P1=P1, P2=P2, PDL=_pdl(), num_warps=16)
 
 
 def rows_g(x, q, s, xs, n, T):

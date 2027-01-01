@@ -10,6 +10,7 @@
     these activations, whose outlier channels (20x) set their groups' scales.
 
     python tests/test_w4a8.py MODEL-Q4_K_M.gguf
+    python tests/test_w4a8.py --swiglu-only    # synthetic inputs, no model or CUDA extension
 """
 import os
 import sys
@@ -30,7 +31,38 @@ def activations(m, k, seed):
     return x
 
 
+def check_swiglu():
+    """Compare the same BF16 gate|up rows with and without the split, including untouched padding."""
+    gen = torch.Generator(device="cuda").manual_seed(42)
+    # Power of two, common projection widths, a minimum tail, a masked tail and no live rows.
+    for ff, m, live in ((8192, 7, 7), (9216, 17, 13), (12288, 1, 1), (15360, 4, 3),
+                        (16640, 3, 2), (17152, 5, 4), (17408, 64, 50), (17408, 3, 0)):
+        gu = torch.randn(m, 2 * ff, dtype=torch.bfloat16, device="cuda", generator=gen)
+        if live > 1:
+            gu[0].zero_()
+        n = torch.tensor([live], dtype=torch.int32, device="cuda")
+        q = torch.full((m, ff), -128, dtype=torch.int8, device="cuda")
+        s = torch.full((ff // 256, m), -1.0, device="cuda")
+        xs = torch.full((ff // 256, m, 16), -128, dtype=torch.int8, device="cuda")
+        old = (q.clone(), s.clone(), xs.clone())
+        KQ.swiglu_g(gu, *old, n, m, split=False)
+        KQ.swiglu_g(gu, q, s, xs, n, m)
+        for name, out, ref in zip(("q", "scale", "sums"), (q, s, xs), old):
+            assert torch.equal(out, ref), (ff, m, live, name)
+        assert (q[live:] == -128).all() and (s[:, live:] == -1).all() and (xs[:, live:] == -128).all()
+        if live:
+            g, u = gu[:live].float().chunk(2, dim=1)
+            rq, ra, _ = W.quantize_ref(g / (1.0 + torch.exp(-g)) * u)
+            assert (q[:live].int() - rq.int()).abs().max() <= 1 and torch.allclose(s[:, :live], ra, rtol=1e-5)
+            sums = q[:live].view(live, -1, 32).sum(-1, dtype=torch.int32)
+            assert torch.equal(W.group_sums(xs[:, :live]), sums), (ff, m, live)
+        print(f"swiglu_g FF={ff} M={m} live={live}: ok")
+
+
 def main():
+    check_swiglu()
+    if sys.argv[1:] == ["--swiglu-only"]:
+        return
     path = sys.argv[1]
     f = GGUFFile(path)
     names = {GGML_Q4_K: [], GGML_Q6_K: []}
