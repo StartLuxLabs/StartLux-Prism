@@ -146,11 +146,14 @@ class Options:
                                     # started in this process first)
     prompt_attention: str = "auto"  # "causal" or "bidirectional" (the module docstring); "auto": bidirectional for a
                                     # StartLux-Decision v1.1 Instant folder or a GGUF marked non-causal
+    q6p: bool = False               # W4A8 only: approximate Q6_K projections with one scale per 32 inputs
 
 
 class Engine:
     def __init__(self, gguf_path, model_dir, options=None, device="cuda"):
         self.opt = options or Options()
+        if self.opt.q6p and self.opt.precision != "w4a8":
+            raise ValueError("Q6P requires W4A8 precision")
         self.device = torch.device(device)
         self.model_dir = model_dir
         self.tp = None                               # tensor parallelism (startlux_prism/tp.py): this rank's group
@@ -284,7 +287,7 @@ class Engine:
         self.letters = w.output.dequant(torch.float32, torch.tensor(self.tok.letters)).to(dev)
         self.out_norm = w.out_norm.to(dev)
         self.layers, self.gdn_index, self.attn_index = [], {}, {}
-        seg = lambda *m: KW4.segments(m, dev)       # noqa: E731
+        seg = lambda *m: KW4.segments(m, dev, q6p=self.opt.q6p)       # noqa: E731
         bar = P.Bar("weights to the GPU (W4A8: the file's 4-bit blocks)", len(w.layers), "layers")
         for i, l in enumerate(w.layers):
             d = {"attn_norm": l.attn_norm.to(dev), "post_norm": l.post_norm.to(dev), "gu": seg(l.ffn_gate, l.ffn_up),

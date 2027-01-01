@@ -5,7 +5,7 @@ read bucket sizes up to 8,192 (larger buckets use the 8,192 entry), weights stre
 bench/w4a8_micro.py); the fastest per shape and count goes into the table.
 
     python bench/w4a8_table.py A-Q4_K_M.gguf [B-Q4_K_M.gguf ...] --out FULL.json [--merge FULL.json] [--m 320,640]
-        [--table startlux_prism/kernels/w4a8_table_rtx5090.json]
+        [--table startlux_prism/kernels/w4a8_table_rtx5090.json] [--q6p]
 
 --out writes every config's time as well, --table the choices only (the engine's file).  --merge starts from an
 earlier --out file (when it exists) and times only the (shape, count) pairs it lacks.
@@ -32,7 +32,7 @@ from w4a8_micro import timed  # noqa: E402
 M_GRID = sorted(set(READ_BUCKETS) | {m for m in TOKEN_BUCKETS if m <= 8192})
 
 
-def engine_shapes(path):
+def engine_shapes(path, *, q6p=False):
     """{(kind, N, K): a W4 of that shape} over the projections the engine builds for this file (engine/model.py
     _w4_weights, _body_w4, _head_w4)."""
     w = GW.load(path)
@@ -40,23 +40,26 @@ def engine_shapes(path):
     qn = cfg.n_head * cfg.head_dim * 2
     shapes = {}
 
+    def segments(*weights):
+        return W.segments(weights, "cuda", q6p=q6p)
+
     def add(segs):
         for s, _ in segs:
             shapes.setdefault((s.kind, s.n, s.k), s)
 
     for i, l in enumerate(w.layers):
-        add(W.segments([l.ffn_gate, l.ffn_up], "cuda"))
-        add(W.segments([l.ffn_down], "cuda"))
+        add(segments(l.ffn_gate, l.ffn_up))
+        add(segments(l.ffn_down))
         if cfg.is_attention(i):
-            qkv = W.segments([l.wq, l.wk, l.wv], "cuda")
+            qkv = segments(l.wq, l.wk, l.wv)
             add(qkv)
-            add(W.segments([l.wo], "cuda"))
+            add(segments(l.wo))
             if i == cfg.n_layer - 1:                                 # the last layer's keys and values; the head's
                 add(W.seg_rows(qkv, qn, W.seg_width(qkv)))           # queries
                 add(W.seg_rows(qkv, 0, qn))
         else:
-            add(W.segments([l.wqkv, l.wz, l.wbeta, l.walpha], "cuda"))
-            add(W.segments([l.wout], "cuda"))
+            add(segments(l.wqkv, l.wz, l.wbeta, l.walpha))
+            add(segments(l.wout))
         torch.cuda.empty_cache()
     return shapes
 
@@ -64,6 +67,7 @@ def engine_shapes(path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("gguf", nargs="+")
+    ap.add_argument("--q6p", action="store_true", help="build separate Q6P table entries for Q6_K projections")
     ap.add_argument("--out")
     ap.add_argument("--recheck", default="", help="config ids to time against the --table file's choices")
     ap.add_argument("--merge")
@@ -82,7 +86,7 @@ def main():
         done = {(k, m) for k, by_m in table.items() for m in by_m}
     seen = set()
     for path in a.gguf:
-        for (kind, N, K), w0 in sorted(engine_shapes(path).items()):
+        for (kind, N, K), w0 in sorted(engine_shapes(path, q6p=a.q6p).items()):
             key = f"{kind},{N},{K}"
             todo = [int(x) for x in a.m.split(",") if (key, x) not in done]
             if key in seen or not todo:
@@ -99,6 +103,8 @@ def main():
                 out = torch.empty(M, N, dtype=torch.bfloat16, device="cuda")
                 res = {}
                 for c, (bm, _, _) in W.CUDA_CFGS.items():     # tiles far from the token count skipped
+                    if not W.supports_cfg(kind, c):
+                        continue
                     if (M <= 64 and bm >= 128) or (M >= 512 and bm <= 16) or (13 <= c <= 19 and M > 256) or \
                             (17 <= c <= 19 and M > 1) or \
                             (c in W.WGMMA_CFGS and not W.wgmma_ok(M, N, K, w0)):
@@ -136,7 +142,7 @@ def recheck(a):
     doc = json.load(open(a.table))
     table, changed, seen = doc["table"], 0, set()
     for path in a.gguf:
-        for (kind, N, K), w0 in sorted(engine_shapes(path).items()):
+        for (kind, N, K), w0 in sorted(engine_shapes(path, q6p=a.q6p).items()):
             key = f"{kind},{N},{K}"
             if key not in table or key in seen:
                 continue
@@ -145,7 +151,8 @@ def recheck(a):
             ws = [w0] + [W.W4(*[t.clone() if torch.is_tensor(t) else t for t in w0]) for _ in range(copies - 1)]
             for m_str, cur in list(table[key].items()):
                 M = int(m_str)
-                cands = [c for c in cfgs if W.wgmma_ok(M, N, K, w0) and not (M <= 64 and W.CUDA_CFGS[c[0]][0] >= 128)]
+                cands = [c for c in cfgs if W.supports_cfg(kind, c[0]) and W.wgmma_ok(M, N, K, w0)
+                         and not (M <= 64 and W.CUDA_CFGS[c[0]][0] >= 128)]
                 if not cands:
                     continue
                 xq, xa, xs = W.quantize_ref(torch.randn(M, K, device="cuda"))

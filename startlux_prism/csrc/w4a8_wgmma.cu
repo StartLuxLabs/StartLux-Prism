@@ -705,6 +705,7 @@ void w4_launch(const torch::Tensor& a, const torch::Tensor& as, const torch::Ten
 void w4a8_wgmma(torch::Tensor a, torch::Tensor as, torch::Tensor xs, torch::Tensor wq, torch::Tensor wsc,
                 std::optional<torch::Tensor> wmn, torch::Tensor wd, std::optional<torch::Tensor> wdm, torch::Tensor out,
                 torch::Tensor n_rows, int64_t kind, int64_t epi, int64_t bm, int64_t stages) {
+  TORCH_CHECK(kind == 0 || kind == 1, "WGMMA supports only Q4_K and Q6_K");
 #ifndef STARTLUX_PRISM_SM90A
   TORCH_CHECK(false, "w4a8_wgmma: the extension was built without sm_90a (STARTLUX_PRISM_CUDA_ARCH=90a)");
 #endif
