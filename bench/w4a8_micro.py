@@ -2,7 +2,7 @@
 dispatch table) at the same token counts: microseconds per GEMM (CUDA graphs of back-to-back calls), with weights
 streamed from DRAM (enough weight copies to exceed L2).
 
-    python bench/w4a8_micro.py MODEL-Q4_K_M.gguf [--m 1,16,64,128,256,512,1024,2048,4096] [--search]
+    python bench/w4a8_micro.py MODEL-Q4_K_M.gguf [--m 1,16,64,128,256,512,1024,2048,4096] [--search] [--q6p]
 
 --search times every CUDA tile config and stage count (csrc/w4a8_gemm.cu) and reports the fastest; otherwise
 w4a8.pick_cuda's choice.  --json writes the rows (with --search, every config's time).
@@ -50,6 +50,7 @@ def main():
     ap.add_argument("gguf")
     ap.add_argument("--m", default="1,16,64,128,256,512,1024,2048,4096")
     ap.add_argument("--search", action="store_true")
+    ap.add_argument("--q6p", action="store_true", help="requantize Q6_K projections with a scale per 32 inputs")
     ap.add_argument("--copies", type=int, default=4, help="weight copies rotated through, at least 3x L2's size")
     ap.add_argument("--json")
     a = ap.parse_args()
@@ -59,9 +60,9 @@ def main():
         if name not in f.tensors:
             continue
         kq = GW._kq(f, name).to("cuda")
-        w0 = W.repack(kq)
+        w0 = W.repack(kq, q6p=a.q6p)
         copies = max(a.copies, -(-3 * torch.cuda.get_device_properties(0).L2_cache_size // w0.nbytes()))
-        ws = [w0] + [W.repack(kq) for _ in range(copies - 1)]
+        ws = [w0] + [W.repack(kq, q6p=a.q6p) for _ in range(copies - 1)]
         N, K = ws[0].n, ws[0].k
         w8 = [torch.randint(-127, 128, (N, K), dtype=torch.int8, device="cuda")
               for _ in range(max(a.copies, -(-3 * torch.cuda.get_device_properties(0).L2_cache_size // (N * K))))]
@@ -73,7 +74,7 @@ def main():
             out = torch.empty(M, N, dtype=torch.bfloat16, device="cuda")
             row = f"{ws[0].kind} {name:22s} [{N:5d}, {K:5d}] M={M:5d}"
             cands = [(c, st) for c in W.CUDA_CFGS for st in ((2,) if 17 <= c <= 19 else (2, 3, 4))
-                     if not (17 <= c <= 19 and M > 8)
+                     if W.supports_cfg(w0.kind, c) and not (17 <= c <= 19 and M > 8)
                      and (c not in W.WGMMA_CFGS or W.wgmma_ok(M, N, K, ws[0]))] if a.search else [None]
             best, times = None, {}
             for cfg in cands:

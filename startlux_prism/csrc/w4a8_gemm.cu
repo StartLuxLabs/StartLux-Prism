@@ -1,9 +1,10 @@
-// W4A8 GEMM on a Q4_K_M file's own weights (kernels/w4a8.py), for sm_80+ (built for sm_120): llama.cpp k-quant values
-// as they are, int8 activations with one scale per 256 inputs, int8 mma.sync tensor cores.
+// W4A8 GEMM (kernels/w4a8.py), for sm_80+: k-quant weights (optional Q6P requantization), int8 activations
+// with one scale per 256 inputs, int8 mma.sync tensor cores.
 //
 //   Q4_K (KIND 0)  W packed two 4-bit values per byte, per 32 inputs 16 bytes, byte t = q[t] | q[t + 16] << 4;
 //                  sc, mn uint8 [K / 256, N, 8] (per 32 inputs); d, dmin fp32 [K / 256, N].  w = d * sc * q - dmin * mn
 //   Q6_K (KIND 1)  W int8 (q - 32); sc int8 [K / 256, N, 16] (per 16 inputs); d fp32 [K / 256, N].   w = d * sc * q
+//   Q6P  (KIND 2)  W int8, sc uint8 [K / 256, N, 8] (per 32 inputs), same d. One k32 MMA per group.
 //   A int8 [M, K] row-major, a fp32 [K / 256, M], xs int8 [K / 256, M, 16] (Q4_K only: per 256 inputs the sums S of
 //   the eight groups of 32, |S| <= 32 * 127, split as S = (S & 63) + 64 (S >> 6): the eight S & 63, then the eight
 //   S >> 6).  The scales and sums are super-block-major, so a stage's copies of them read whole lines (row-major,
@@ -88,7 +89,7 @@ struct Cfg {
   static constexpr int THREADS = WARPS_M * WARPS_N * 32;
   static constexpr int WM = BM / WARPS_M, WN = BN / WARPS_N, MT = WM / 16, NT = WN / 8;
   static constexpr int WROW = KIND == 0 ? BK / 2 : BK;  // weight bytes per row and stage
-  static constexpr int SCB = KIND == 0 ? 4 : 8;         // scale bytes per weight row and stage
+  static constexpr int SCB = (KIND == 0 || KIND == 2) ? 4 : 8;  // scale bytes per weight row and stage
   static constexpr int OFF_W = BM * BK;
   static constexpr int OFF_SC = OFF_W + BN * WROW;
   static constexpr int OFF_MN = OFF_SC + BN * SCB;                      // Q4_K: the super-block's 8 mins per row
@@ -98,7 +99,7 @@ struct Cfg {
   static constexpr int OFF_DM = OFF_D + BN * 4;
   static constexpr int STAGE = (OFF_DM + (KIND == 0 ? BN * 4 : 0) + 127) / 128 * 128;
   static constexpr int SMEM = STAGES * STAGE;
-  static_assert(NT % 4 == 0 || KIND == 1, "Q4_K B fragments load four n8 tiles at a time");
+  static_assert(NT % 4 == 0 || KIND != 0, "Q4_K B fragments load four n8 tiles at a time");
   static_assert(NT % 2 == 0, "B fragments load two n8 tiles at a time");
 };
 
@@ -167,6 +168,8 @@ __global__ void __launch_bounds__(WARPS_M* WARPS_N * 32, MINB)
           cp_async8(smem_u32(st + C::OFF_MN + i * 8), wmn + gn * 8, ok);
           cp_async4(smem_u32(st + C::OFF_DM + i * 4), wdm + gn, ok);
         }
+      } else if constexpr (KIND == 2) {
+        cp_async4(smem_u32(st + C::OFF_SC + i * 4), wsc + gn * 8 + (kt % 2) * 4, ok);
       } else {
         cp_async8(smem_u32(st + C::OFF_SC + i * 8), wsc + gn * 16 + (kt % 2) * 8, ok);
       }
@@ -209,10 +212,10 @@ __global__ void __launch_bounds__(WARPS_M* WARPS_N * 32, MINB)
         cp_async_commit();
       }
       const uint8_t* st = smem + (kt % STAGES) * C::STAGE;
-      // this thread's columns' sub-block scales of the stage: Q4_K one byte per sub-block (a word per column), Q6_K
+      // this thread's columns' sub-block scales of the stage: Q4_K/Q6P one byte per sub-block, Q6_K
       // eight int8 scales per column (read per step)
-      uint32_t scw[KIND == 0 ? NT : 1][2];
-      if constexpr (KIND == 0) {
+      uint32_t scw[(KIND == 0 || KIND == 2) ? NT : 1][2];
+      if constexpr (KIND == 0 || KIND == 2) {
 #pragma unroll
         for (int jt = 0; jt < NT; ++jt)
 #pragma unroll
@@ -255,7 +258,7 @@ __global__ void __launch_bounds__(WARPS_M* WARPS_N * 32, MINB)
         const bool first = h == 0 && ks == 0;  // the super-block's first sub-block starts the integer sums
 #pragma unroll
         for (int jt = 0; jt < NT; ++jt) {
-          if constexpr (KIND == 0) {
+          if constexpr (KIND == 0 || KIND == 2) {
             int32_t p[MT][4];  // this column tile's MMAs (MT of them in flight), then their scaling
 #pragma unroll
             for (int i = 0; i < MT; ++i) mma_k32(p[i], af[ks % 2][i], bf[ks % 2][jt][0], bf[ks % 2][jt][1]);
@@ -887,10 +890,18 @@ void gemv_rows(const torch::Tensor& a, const torch::Tensor& as, const torch::Ten
 void w4a8_gemm(torch::Tensor a, torch::Tensor as, torch::Tensor xs, torch::Tensor wq, torch::Tensor wsc,
                std::optional<torch::Tensor> wmn, torch::Tensor wd, std::optional<torch::Tensor> wdm, torch::Tensor out,
                torch::Tensor n_rows, int64_t kind, int64_t epi, int64_t cfg, int64_t stages, int64_t pdl) {
+  TORCH_CHECK(kind >= 0 && kind <= 2, "unknown W4A8 weight kind");
+  if (kind == 2) {
+    TORCH_CHECK(cfg >= 0 && cfg <= 12 && stages >= 2 && stages <= 4, "Q6P needs tile cfg 0-12 and 2-4 stages");
+    TORCH_CHECK(wq.dtype() == torch::kInt8 && wq.dim() == 2 && wq.is_contiguous() && wq.size(0) == wd.size(1) &&
+                    wq.size(1) == a.size(1) && wsc.dtype() == torch::kUInt8 && wsc.dim() == 3 &&
+                    wsc.size(0) == a.size(1) / 256 && wsc.size(2) == 8,
+                "Q6P needs int8 weights [N, K] and uint8 scales [K / 256, N, 8]");
+  }
   TORCH_CHECK(a.dtype() == torch::kInt8 && a.stride(1) == 1 && a.stride(0) == a.size(1), "contiguous int8 A");
   TORCH_CHECK(epi == 0 ? out.dtype() == torch::kBFloat16 : out.dtype() == torch::kFloat32, "output dtype");
-  TORCH_CHECK(kind == 1 || (wmn.has_value() && wdm.has_value()), "Q4_K needs mins and dmin");
-  TORCH_CHECK(kind == 1 || (xs.dtype() == torch::kInt8 && xs.numel() == a.numel() / 16 && xs.is_contiguous() &&
+  TORCH_CHECK(kind != 0 || (wmn.has_value() && wdm.has_value()), "Q4_K needs mins and dmin");
+  TORCH_CHECK(kind != 0 || (xs.dtype() == torch::kInt8 && xs.numel() == a.numel() / 16 && xs.is_contiguous() &&
                             wmn->is_contiguous() && wdm->is_contiguous()),
               "int8 split activation sums [K / 256, M, 16]");
   const torch::Tensor mn = wmn.has_value() ? *wmn : wsc, dm = wdm.has_value() ? *wdm : wd;
@@ -904,9 +915,12 @@ void w4a8_gemm(torch::Tensor a, torch::Tensor as, torch::Tensor xs, torch::Tenso
     if (kind == 0) {                                           \
       if (epi == 0) { W4A8_STAGES(0, 0, BM, BN, WMN, WNN, MB) } \
       else { W4A8_STAGES(0, 1, BM, BN, WMN, WNN, MB) }          \
-    } else {                                                   \
+    } else if (kind == 1) {                                    \
       if (epi == 0) { W4A8_STAGES(1, 0, BM, BN, WMN, WNN, MB) } \
       else { W4A8_STAGES(1, 1, BM, BN, WMN, WNN, MB) }          \
+    } else {                                                   \
+      if (epi == 0) { W4A8_STAGES(2, 0, BM, BN, WMN, WNN, MB) } \
+      else { W4A8_STAGES(2, 1, BM, BN, WMN, WNN, MB) }          \
     }                                                          \
     break;
   if (cfg >= 17 && cfg <= 19) {  // GEMV (up to 8 rows): a warp's own 1, 2 or 4 columns

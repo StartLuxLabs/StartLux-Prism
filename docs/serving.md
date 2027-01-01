@@ -40,6 +40,16 @@ Files run here: `StartLux-Decision-v1.1-27B-AutoThink-Q8_0.gguf` (28.60 GB, SHA-
 dequantized, on cuBLAS: the reference), `w4a8` (a Q4_K_M file's own 4-bit weights: its default) or `mxfp4` (the MLP
 in MXFP4, the rest W8A8 from a Q8_0 file; needs `--calib` and, for the smoothed result, `--mxfp4-side`).
 
+**Experimental Q6P** is off by default. With `--precision w4a8 --q6p` (or `auto` resolving to W4A8), the engine
+requantizes Q6_K projections in memory at load time. Two adjacent groups of 16 inputs share one scale, allowing
+one int8 dot product per 32 inputs. Rounding and clipping can change probabilities and decisions. Check quality
+on your workload before using it. Q4_K projections and the GGUF file stay unchanged. The server reports
+`lower_precision: true` in `/health`. Omit `--q6p` and restart to restore the file's original Q6_K weights.
+
+For a comparison on your GPU, run `python bench/w4a8_micro.py MODEL-Q4_K_M.gguf` with and without `--q6p`.
+Q6P uses regular CUDA tiles (0–12) and its own tuning entries. A Q6_K tuning table can outperform Q6P,
+especially on GPUs with specialized GEMV or WGMMA kernels.
+
 **KV cache:** `--kv-fp8` stores keys and values as e4m3 bytes with one fp32 scale per token and KV head, half the
 bf16 KV memory.  It is the flag that keeps the 9B's 32k context inside 16 GB.
 

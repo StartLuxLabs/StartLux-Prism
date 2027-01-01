@@ -177,6 +177,8 @@ def main():
     ap.add_argument("--precision", default="auto", choices=("auto", "bf16", "int8", "w4a8", "mxfp4"),
                     help="auto: w4a8 for a k-quant file (Q4_K_M: its own 4-bit weights), int8 (W8A8) for Q8_0; "
                          "mxfp4: MLP in MXFP4, the rest W8A8 from a Q8_0 file")
+    ap.add_argument("--q6p", action="store_true",
+                    help="experimental W4A8 only: requantize Q6_K projections at load time, may change predictions")
     ap.add_argument("--calib", default="",
                     help="int8/mxfp4: the activation ranges file (default: "
                          "~/.cache/startlux-prism/calib/<model file>-<size>-v1.pt, under $STARTLUX_PRISM_CACHE if set)")
@@ -258,6 +260,8 @@ def main():
     from . import calib as CAL
     if a.precision == "auto":
         a.precision = CAL.auto_precision(a.gguf)
+    if a.q6p and a.precision != "w4a8":
+        ap.error("--q6p requires W4A8 precision")
     if a.precision in ("int8", "mxfp4") and not a.calib:
         a.calib = CAL.default_path(a.gguf)
     if a.kv_fp8 and a.attn_qk8:
@@ -285,8 +289,9 @@ def main():
         sys.exit(f"--kv-fp8 keeps keys and values as e4m3, which needs sm_89 or newer (Ada, Hopper, Blackwell), not "
                  f"sm_{gpu.major}{gpu.minor}")
     label = {"auto_think": "v1.1 AutoThink", "instant": "v1.1 Instant, prompt read bidirectionally"}.get(kind, kind)
+    precision = "w4a8 + Q6P (approximate)" if a.q6p else a.precision
     P.step(f"StartLux-Prism: {os.path.basename(a.gguf)} ({label}) as "
-           f"{a.precision}{' (lower precision)' if a.precision == 'mxfp4' else ''} on {gpu.name} "
+           f"{precision}{' (lower precision)' if a.precision == 'mxfp4' else ''} on {gpu.name} "
            f"(sm_{gpu.major}{gpu.minor}, {gpu.total_memory / 2**30:.0f} GiB)"
            + (f" and {a.tp - 1} more (tensor parallel)" if a.tp > 1 else ""))
     thinks = kind == "auto_think" and a.precision in ("int8", "bf16", "w4a8", "mxfp4")  # thoughts: engine/decode.py
@@ -298,7 +303,7 @@ def main():
             a.think_kv_rows = a.think_kv_rows or a.think_seqs * (max_budget + 1024)
     engine = Engine(a.gguf, a.model_dir, Options(precision=a.precision, max_tokens=a.max_tokens, graphs=not a.no_graphs,
                                                   graph_max_tokens=a.graph_max_tokens, mem_fraction=a.mem_fraction,
-                                                  calib=a.calib, mxfp4_side=a.mxfp4_side,
+                                                  calib=a.calib, mxfp4_side=a.mxfp4_side, q6p=a.q6p,
                                                   prefix_cache=a.prefix_cache,
                                                   prefix_cache_tokens=a.prefix_cache_tokens,
                                                   prefix_cache_min=a.prefix_cache_min, attn_qk8=a.attn_qk8,
@@ -343,7 +348,7 @@ def main():
     models = json.dumps({"models": [{"name": a.name, "description": "StartLux-Decision typed decision model on "
                                      "StartLux-Prism", "release_date": "2026-10-01"}]}).encode()
     health = json.dumps({"status": "ok", "model": a.name, "precision": a.precision,
-                         "lower_precision": a.precision == "mxfp4", "tp": a.tp,
+                         "lower_precision": a.precision == "mxfp4" or a.q6p, "tp": a.tp,
                          "max_tokens": engine.max_tokens,
                          "batch_tokens": budget, "kind": kind, "think_mode": defaults.think_mode if thinks else "never",
                          "none_check": none_check, "allow_none": allow_none, "images": engine.vision is not None,

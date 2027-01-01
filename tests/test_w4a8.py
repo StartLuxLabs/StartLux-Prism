@@ -9,6 +9,7 @@
   * the result against the unquantized product (fp32 activations x the exact k-quant weights): a few per cent on
     these activations, whose outlier channels (20x) set their groups' scales.
 
+    python tests/test_w4a8.py MODEL-Q4_K_M.gguf --q6p    # compare to the requantized reference for Q6_K
     python tests/test_w4a8.py MODEL-Q4_K_M.gguf
 """
 import os
@@ -33,6 +34,7 @@ def activations(m, k, seed):
 def main():
     path = sys.argv[1]
     f = GGUFFile(path)
+    q6p = "--q6p" in sys.argv[2:]
     names = {GGML_Q4_K: [], GGML_Q6_K: []}
     for name, t in f.tensors.items():
         if t.type in names and name.startswith("blk.") and len(names[t.type]) < 3:
@@ -40,7 +42,7 @@ def main():
     bad = 0
     for typ, ns in names.items():
         for name in ns:
-            w = W.repack(GW._kq(f, name).to("cuda"))
+            w = W.repack(GW._kq(f, name).to("cuda"), q6p=q6p)
             exact_w = GW._kq(f, name).to("cuda").dequant(torch.float32)
             for m, live in ((1, 1), (7, 7), (64, 50), (300, 300), (1000, 997)):
                 x = activations(m, w.k, seed=m)
@@ -52,7 +54,7 @@ def main():
                 runs += [(f"cuda {c}/{st}", lambda o, e, c=c, st=st: W.gemm(xq, a, xs, w, o, n_rows, epi=e,
                                                                              cfg=(c, st)))
                          for c in W.CUDA_CFGS for st in ((2,) if 17 <= c <= 19 else (2, 3, 4))
-                         if not (17 <= c <= 19 and m > 8)        # 17-19: the GEMV, up to 8 rows
+                         if W.supports_cfg(w.kind, c) and not (17 <= c <= 19 and m > 8)
                          and (c not in W.WGMMA_CFGS or W.wgmma_ok(m, w.n, w.k, w))]   # 20-21: Hopper
                 fails, ran = [], 0
                 for label, run in runs:

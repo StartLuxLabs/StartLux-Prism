@@ -1,11 +1,12 @@
-"""W4A8 projections on a Q4_K_M file's own weights: llama.cpp k-quant values as they are (no requantization), int8
-activations with one scale per 256 inputs, int8 tensor cores.
+"""W4A8 projections on a Q4_K_M file's own weights by default, int8 activations with one scale per 256 inputs.
+Optional Q6P requantizes Q6_K projections at load time and can change predictions.
 
 Weights, repacked at load (repack):
   Q4_K  w = d * sc * q - dmin * m: q 4-bit (0..15), per 32 inputs a 6-bit scale sc and min m, per 256 fp16 d and dmin.
         q packed two per byte, per 32 inputs 16 bytes, byte t = q[t] | q[t + 16] << 4: one 32-bit word holds a thread's
         k = 4i..4i+3 (low nibbles) and 4i+16..4i+19 (high nibbles) of an m16n8k32 B fragment, two masks unpack it.
   Q6_K  w = d * sc * q: q 6-bit (-32..31), per 16 inputs an int8 scale sc, per 256 fp16 d; kept as int8 q.
+  Q6P   w ~ d * sc * q: int8 q and a shared positive scale per 32 inputs, same d. Opt-in only.
 The scales (sc, m, d, dmin) are stored super-block-major, so the GEMM's tiles copy them as whole lines.
 Activations (kernels/quant.py, GROUP=256): xq int8 with one fp32 scale a per 256 inputs, and for Q4_K's mins the
 sum S of xq over each 32 (|S| <= 32 * 127), split into int8 bytes S & 63 and S >> 6 (quantize_ref); a and the split
@@ -19,6 +20,7 @@ per 256-input super-block b, in increasing b,
         y = fma(a[m, b], t, y)
   Q6_K  acc = sum over its 16 sub-blocks h of sc[n, h] * (xq . q)_h         int32, exact
         y = fma(a[m, b], d[n, b] * float(acc), y)
+  Q6P   same as Q6_K with 8 sub-blocks of 32, exact for the requantized weights
 then bf16(y), or out + y for the fp32 residual (epi 1).  Sub-block scales are integers, so inside a super-block
 everything is integer arithmetic; one floating-point step per 256 inputs.  (Activations per 32 inputs, as llama.cpp's
 MMQ, are about twice as close to the unquantized product but need a floating-point step per 32 - tests/quant_sim.py.)
@@ -44,12 +46,12 @@ QK_K = 256
 class W4(NamedTuple):
     """A repacked k-quant matrix [n, k]: the values row-major, the scales super-block-major (a super-block's scales of
     consecutive rows side by side: the GEMM's tiles read them as whole lines)."""
-    kind: str               # "q4k" or "q6k"
-    q: torch.Tensor         # q4k: uint8 [n, k / 2] packed; q6k: int8 [n, k]
-    sc: torch.Tensor        # q4k: uint8 [k / 256, n, 8]; q6k: int8 [k / 256, n, 16]
-    mn: torch.Tensor        # q4k: uint8 [k / 256, n, 8] (mins); q6k: None
+    kind: str               # "q4k", "q6k" or "q6p" (one uint8 scale per 32 inputs)
+    q: torch.Tensor         # q4k: uint8 [n, k / 2] packed; q6k/q6p: int8 [n, k]
+    sc: torch.Tensor        # q4k/q6p: uint8 [k / 256, n, 8]; q6k: int8 [k / 256, n, 16]
+    mn: torch.Tensor        # q4k: uint8 [k / 256, n, 8] (mins); q6k/q6p: None
     d: torch.Tensor         # fp32 [k / 256, n]
-    dm: torch.Tensor        # q4k: fp32 [k / 256, n] (dmin); q6k: None
+    dm: torch.Tensor        # q4k: fp32 [k / 256, n] (dmin); q6k/q6p: None
     n: int
     k: int
 
@@ -67,8 +69,19 @@ class W4(NamedTuple):
         return sum(t.numel() * t.element_size() for t in (self.q, self.sc, self.mn, self.d, self.dm) if t is not None)
 
 
-def repack(kq: GW.KQuant) -> W4:
-    """A KQuant matrix (on the GPU) -> W4."""
+def _q6p(q, sc):
+    """Requantize pairs of 16-value groups to one scale per 32 values. Round ties to even and saturate."""
+    n, nb, _ = sc.shape
+    pairs = sc.to(torch.int16).view(n, nb, 8, 2)   # abs(-128) needs more than int8
+    shared = ((pairs.abs().amax(-1, keepdim=True) + 3) // 4).clamp_min(1)
+    # The product fits in int16. With q=-32 and sc=-4, shared=1 gives +128, clipped to +127.
+    values = q.view(n, nb, 8, 2, 16) * pairs[..., None]
+    rounded = torch.round(values.float() / shared[..., None])
+    return rounded.clamp_(-128, 127).to(torch.int8).view_as(q), shared.squeeze(-1).to(torch.uint8)
+
+
+def repack(kq: GW.KQuant, *, q6p=False) -> W4:
+    """A KQuant matrix -> W4. Only q6p=True changes the file's Q6_K weights."""
     raw = kq.raw
     n, nb = raw.shape[0], raw.shape[1]
     if kq.type == GGML_Q4_K:
@@ -88,9 +101,12 @@ def repack(kq: GW.KQuant) -> W4:
             parts += [(lo & 0xF) | ((top & 3) << 4), (hi & 0xF) | (((top >> 2) & 3) << 4),
                       (lo >> 4) | (((top >> 4) & 3) << 4), (hi >> 4) | (((top >> 6) & 3) << 4)]
         q = (torch.cat(parts, 1) - 32).to(torch.int8).reshape(n, kq.k)
-        sc = b[:, 192:208].contiguous().view(torch.int8).reshape(n, nb, 16).transpose(0, 1)
+        sc = b[:, 192:208].contiguous().view(torch.int8).reshape(n, nb, 16)
+        if q6p:
+            q, sc = _q6p(q, sc)
         d = GW._f16(b[:, 208:210]).view(n, nb)
-        return W4("q6k", q.contiguous(), sc.contiguous(), None, d.t().contiguous(), None, n, kq.k)
+        return W4("q6p" if q6p else "q6k", q.contiguous(), sc.transpose(0, 1).contiguous(),
+                  None, d.t().contiguous(), None, n, kq.k)
     raise ValueError(f"k-quant type {kq.type}: Q4_K and Q6_K are supported")
 
 
@@ -104,14 +120,14 @@ def concat(ws):
     return W4(ws[0].kind, cat("q"), cat("sc"), cat("mn"), cat("d"), cat("dm"), sum(w.n for w in ws), ws[0].k)
 
 
-def segments(kqs, device):
+def segments(kqs, device, *, q6p=False):
     """The KQuant matrices of a fused projection (e.g. qkv|z|b|a) -> [(W4, first output column)]: neighbours of one
     kind fused into one matrix (a Q4_K_M file mixes Q4_K and Q6_K inside some, e.g. a Q6_K v under Q4_K q and k)."""
     out, off = [], 0
     for kq in kqs:
         if not isinstance(kq, GW.KQuant):
             raise ValueError(f"the W4A8 path needs k-quant projections, not {type(kq).__name__}")
-        w = repack(kq.to(device))
+        w = repack(kq.to(device), q6p=q6p)
         if out and out[-1][0].kind == w.kind:
             out[-1] = (concat([out[-1][0], w]), out[-1][1])
         else:
@@ -190,9 +206,10 @@ def gemm_ref(xq, a, xs, w: W4):
             mins = sums[:, b * 8:(b + 1) * 8].to(torch.float64) @ w.mn[b].to(torch.float64).T
             t = fma32(-w.dm[b][None].expand(m, -1), mins.to(torch.float32), w.d[b][None] * acc.to(torch.float32))
         else:
-            q = w.q[:, b * 256:(b + 1) * 256].reshape(w.n, 16, 16).to(torch.float64)
-            xb = x64[:, b * 256:(b + 1) * 256].reshape(m, 16, 16)
-            p = torch.einsum("mhk,nhk->mnh", xb, q)
+            groups = 8 if w.kind == "q6p" else 16
+            q = w.q[:, b * 256:(b + 1) * 256].reshape(w.n, groups, -1).to(torch.float64)
+            xb = x64[:, b * 256:(b + 1) * 256].reshape(m, groups, -1)
+            p = torch.einsum("mgk,ngk->mng", xb, q)
             acc = (p * w.sc[b].to(torch.float64)[None]).sum(-1)
             t = w.d[b][None] * acc.to(torch.float32)
         y = fma32(a[b][:, None].expand(m, w.n), t, y)
@@ -255,8 +272,8 @@ def _q4k_kernel(a_ptr, as_ptr, xs_ptr, q_ptr, sc_ptr, mn_ptr, d_ptr, dm_ptr, out
 
 
 @triton.jit
-def _q6k_kernel(a_ptr, as_ptr, q_ptr, sc_ptr, d_ptr, out_ptr, n_ptr, M, N, K, ldo,
-                BM: tl.constexpr, BN: tl.constexpr, GROUP_M: tl.constexpr, EPI: tl.constexpr):
+def _q6_kernel(a_ptr, as_ptr, q_ptr, sc_ptr, d_ptr, out_ptr, n_ptr, M, N, K, ldo,
+                BM: tl.constexpr, BN: tl.constexpr, GROUP_M: tl.constexpr, EPI: tl.constexpr, Q6P: tl.constexpr):
     live = tl.load(n_ptr)
     pm, pn = _tile(tl.program_id(0), M, N, live, BM, BN, GROUP_M)
     if pm * BM >= live:
@@ -270,14 +287,18 @@ def _q6k_kernel(a_ptr, as_ptr, q_ptr, sc_ptr, d_ptr, out_ptr, n_ptr, M, N, K, ld
     y = tl.zeros([BM, BN], dtype=tl.float32)
     for b in range(NB):
         acc = tl.zeros([BM, BN], dtype=tl.int32)
-        for j in tl.static_range(8):                    # 32 inputs: two 16-input sub-blocks, each its own scale
+        for j in tl.static_range(8):
             g = b * 8 + j
             a = tl.load(a_ptr + rm[:, None] * K + g * 32 + k32[None, :], mask=mm[:, None], other=0)
             w = tl.trans(tl.load(q_ptr + rn[:, None] * K + g * 32 + k32[None, :], mask=mn[:, None], other=0))
-            lo = tl.dot(tl.where(first[None, :], a, 0), w, out_dtype=tl.int32)
-            hi = tl.dot(tl.where(first[None, :], 0, a), w, out_dtype=tl.int32)
-            acc += lo * tl.load(sc_ptr + (b * N + rn) * 16 + 2 * j, mask=mn, other=0).to(tl.int32)[None, :]
-            acc += hi * tl.load(sc_ptr + (b * N + rn) * 16 + 2 * j + 1, mask=mn, other=0).to(tl.int32)[None, :]
+            if Q6P:
+                acc += tl.dot(a, w, out_dtype=tl.int32) * tl.load(
+                    sc_ptr + (b * N + rn) * 8 + j, mask=mn, other=0).to(tl.int32)[None, :]
+            else:
+                lo = tl.dot(tl.where(first[None, :], a, 0), w, out_dtype=tl.int32)
+                hi = tl.dot(tl.where(first[None, :], 0, a), w, out_dtype=tl.int32)
+                acc += lo * tl.load(sc_ptr + (b * N + rn) * 16 + 2 * j, mask=mn, other=0).to(tl.int32)[None, :]
+                acc += hi * tl.load(sc_ptr + (b * N + rn) * 16 + 2 * j + 1, mask=mn, other=0).to(tl.int32)[None, :]
         t = libdevice.mul_rn(tl.load(d_ptr + b * N + rn, mask=mn, other=0.0)[None, :], acc.to(tl.float32))
         y = libdevice.fma(tl.load(as_ptr + b * M + rm, mask=mm, other=0.0)[:, None], t, y)
     _store(y, out_ptr, rm, rn, mm, mn, ldo, EPI)
@@ -292,11 +313,16 @@ CUDA_CFGS = {  # csrc/w4a8_gemm.cu: cfg id -> (BM, BN, warps); 13-16: K groups (
 WGMMA_CFGS = (20, 21)
 
 
+def supports_cfg(kind, cfg):
+    """Q6P has only the regular tile path, with eight scale bytes per super-block."""
+    return cfg in CUDA_CFGS and (kind != "q6p" or 0 <= cfg <= 12)
+
+
 def wgmma_ok(M, N, K, w=None):
     """csrc/w4a8_wgmma.cu runs this product: a Hopper GPU with the sm_90a build, and the operands its TMA copies take
     (K a multiple of 256, M and N of 4, 16-byte aligned values)."""
     from . import cuda_ext as CX
-    if not CX.has_wgmma() or K % 256 or M % 4 or N % 4:
+    if (w is not None and w.kind == "q6p") or not CX.has_wgmma() or K % 256 or M % 4 or N % 4:
         return False
     return w is None or all(t is None or t.data_ptr() % 16 == 0 for t in (w.q, w.sc, w.mn, w.d, w.dm))
 
@@ -321,9 +347,12 @@ def pick_cuda(M, N, kind, K=None):
     beyond them), or pick_rule for a shape it does not have."""
     entries = _table().get((kind, N, K))
     if entries:
-        return next((c for m, c in entries if m >= M), entries[-1][1])
-    if M >= 128 and K is not None and wgmma_ok(M, N, K):   # Hopper: its warpgroup MMA, 1.4-2.1x the rule's from
-        return 20, 3                                         # 128 rows (the 27B's shapes on the H200)
+        cfg = next((c for m, c in entries if m >= M), entries[-1][1])
+        if kind != "q6p" or (len(cfg) == 2 and supports_cfg(kind, cfg[0]) and cfg[1] in (2, 3, 4)):
+            return cfg
+        return pick_rule(M, N, kind)
+    if kind != "q6p" and M >= 128 and K is not None and wgmma_ok(M, N, K):
+        return 20, 3
     return pick_rule(M, N, kind)
 
 
@@ -331,7 +360,8 @@ def pick_rule(M, N, kind):
     """(cfg, stages) of csrc/w4a8_gemm.cu for a shape the table lacks, from bench/w4a8_micro.py --search on the RTX 5090
     (4B shapes): narrow tiles and many CTAs while the weight stream dominates, then 64x32 warp tiles (cfgs 8 and 11)
     for Q4_K and 64x64 tiles (cfg 2) for Q6_K, whose registers cap it."""
-    if kind == "q4k":
+    # Q6P on RTX 4060: use Q6_K's tiles at 2-256 rows and Q4_K's k32 choices elsewhere.
+    if kind == "q4k" or (kind == "q6p" and (M <= 1 or M > 256)):
         if M <= 1:
             return 6, 2
         if M <= 64:
@@ -356,13 +386,16 @@ def gemm(xq, a, xs, w: W4, out, n_rows, epi=0, cfg=None, pdl=0):
     w4a8.pick_cuda; pdl: launched to overlap the kernel before (programmatic dependent launch, 1-3: csrc)."""
     from . import cuda_ext as CX
     c, stages = cfg or pick_cuda(xq.shape[0], w.n, w.kind, w.k)
+    if w.kind == "q6p" and (not supports_cfg(w.kind, c) or stages not in (2, 3, 4)):
+        raise ValueError("Q6P requires tile cfg 0-12 with 2-4 stages")
     if c in WGMMA_CFGS and cfg is None and not wgmma_ok(xq.shape[0], w.n, w.k, w):
         c, stages = pick_rule(xq.shape[0], w.n, w.kind)     # operands its TMA copies cannot take (alignment)
+    kind = {"q4k": 0, "q6k": 1, "q6p": 2}[w.kind]
     if c in WGMMA_CFGS:
-        CX.load().w4a8_wgmma(xq, a, xs, w.q, w.sc, w.mn, w.d, w.dm, out, n_rows, 0 if w.kind == "q4k" else 1, epi,
+        CX.load().w4a8_wgmma(xq, a, xs, w.q, w.sc, w.mn, w.d, w.dm, out, n_rows, kind, epi,
                              CUDA_CFGS[c][0], stages)
         return
-    CX.load().w4a8_gemm(xq, a, xs, w.q, w.sc, w.mn, w.d, w.dm, out, n_rows, 0 if w.kind == "q4k" else 1, epi, c,
+    CX.load().w4a8_gemm(xq, a, xs, w.q, w.sc, w.mn, w.d, w.dm, out, n_rows, kind, epi, c,
                         stages, int(pdl))
 
 
@@ -385,5 +418,6 @@ def gemm_triton(xq, a, xs, w: W4, out, n_rows, epi=0, cfg=None):
         _q4k_kernel[grid](xq, a, xs, w.q, w.sc, w.mn, w.d, w.dm, out, n_rows, M, N, K, out.stride(0),
                           BM=BM, BN=BN, GROUP_M=8, EPI=epi, num_warps=warps, num_stages=stages)
     else:
-        _q6k_kernel[grid](xq, a, w.q, w.sc, w.d, out, n_rows, M, N, K, out.stride(0),
-                          BM=BM, BN=BN, GROUP_M=8, EPI=epi, num_warps=warps, num_stages=stages)
+        _q6_kernel[grid](xq, a, w.q, w.sc, w.d, out, n_rows, M, N, K, out.stride(0),
+                          BM=BM, BN=BN, GROUP_M=8, EPI=epi, Q6P=w.kind == "q6p",
+                          num_warps=warps, num_stages=stages)
