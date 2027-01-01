@@ -522,6 +522,16 @@ From StartLuxLabs/StartLux-Prism#21 (eric8810), merged on its own first; the PR'
 * **Off by default:** it moves the probabilities a little and pays only where memory is short. Not run yet with `--tp`
   or on Hopper.
 
+## W4A8 SwiGLU and activation quantization (2027-01-01)
+
+The 27B's gate and up projections each have 17,408 columns. A single power-of-two vector processes 32,768 lanes
+per row. `swiglu_g` in `startlux_prism/kernels/quant.py` processes 16,384 and 1,024 columns in the same launch.
+The split falls between 256-value groups, so each scale and each sum of 32 quantized values uses the same inputs.
+Widths that would use just as many lanes after splitting keep the single vector.
+
+Run `python tests/test_w4a8.py --swiglu-only` to check both paths on synthetic BF16 inputs, including padded rows.
+`python bench/w4a8_swiglu_micro.py --ff 17408` times both paths on the same tensors with CUDA graphs.
+
 ## Opt-in
 
 * **int8 attention scores** (`--attn-qk8`, `Options.attn_qk8`): keys also kept as int8 (one scale per token and kv
